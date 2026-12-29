@@ -41,6 +41,7 @@ export class SandboxApp {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.needsUpdate = true;
+    this.renderer.localClippingEnabled = true;
 
     this.scene = new THREE.Scene();
     this.cameraRig = new CameraRig(canvas);

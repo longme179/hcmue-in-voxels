@@ -47,9 +47,16 @@ interface PlacedC4 {
 interface ActiveIncursion {
   rig: IncursionVisualRig;
   center: THREE.Vector3;
+  portalPos: THREE.Vector3;
+  hoverPos: THREE.Vector3;
+  approachDir: THREE.Vector3;
+  emergeStartPos: THREE.Vector3;
+  emergeEndPos: THREE.Vector3;
   age: number;
   impacted: boolean;
+  clipCleared: boolean;
   ringTimer: number;
+  sparkTimer: number;
 }
 
 export interface ToolStateCallbacks {
@@ -62,9 +69,11 @@ export interface ToolStateCallbacks {
 const PIERCE_SAMPLE_DEPTHS_M = [0, 5.5, 11.5, 17.5, 23.5];
 const PURPLE_FUSE_TIME_SEC = 0.78;
 const PURPLE_LAUNCH_TIME_SEC = 1.05;
-const INCURSION_RIFT_END_SEC = 2.8;
-const INCURSION_IMPACT_SEC = 8.4;
-const INCURSION_TOTAL_SEC = 12.6;
+const INCURSION_PORTAL_OPEN_SEC = 4.2;
+const INCURSION_EMERGE_END_SEC = 13.0;
+const INCURSION_PORTAL_CLOSE_SEC = 16.0;
+const INCURSION_IMPACT_SEC = 22.5;
+const INCURSION_TOTAL_SEC = 27.5;
 
 export class ToolManager {
   private scene: THREE.Scene;
@@ -595,20 +604,45 @@ export class ToolManager {
     }
     const rig = createIncursionVisual();
     const center = new THREE.Vector3(target.x, 0, target.z);
-    rig.group.position.copy(center);
-    rig.riftGroup.position.set(0, 235, 0);
-    rig.invertedWorld.position.set(0, 255, 0);
-    rig.invertedWorld.scale.setScalar(0.05);
+    const camPos = this.cameraRig.camera.position;
+
+    const farDir = new THREE.Vector3(center.x - camPos.x, 0, center.z - camPos.z);
+    if (farDir.lengthSq() < 1) farDir.set(-0.7, 0, -0.7);
+    farDir.normalize().applyAxisAngle(new THREE.Vector3(0, 1, 0), 0.52);
+
+    const portalPos = new THREE.Vector3(center.x + farDir.x * 420, 235, center.z + farDir.z * 420);
+    const hoverPos = new THREE.Vector3(center.x, 210, center.z);
+    const approachDir = hoverPos.clone().sub(portalPos).normalize();
+    const emergeStartPos = portalPos.clone().addScaledVector(approachDir, -195);
+    const emergeEndPos = portalPos.clone().addScaledVector(approachDir, 225);
+
+    rig.group.position.set(0, 0, 0);
+    rig.portalGroup.position.copy(portalPos);
+    rig.portalGroup.lookAt(hoverPos);
+    rig.portalGroup.scale.setScalar(0.02);
+
+    rig.clipPlane.setFromNormalAndCoplanarPoint(approachDir, portalPos);
+    rig.invertedWorldMat.clippingPlanes = [rig.clipPlane];
+    rig.invertedWorld.position.copy(emergeStartPos);
+    rig.invertedWorld.visible = false;
+
     this.scene.add(rig.group);
 
     this.activeIncursion = {
       rig,
       center,
+      portalPos,
+      hoverPos,
+      approachDir,
+      emergeStartPos,
+      emergeEndPos,
       age: 0,
       impacted: false,
+      clipCleared: false,
       ringTimer: 0,
+      sparkTimer: 0,
     };
-    this.voxelWorld.debris.spawnShockwave(new THREE.Vector3(center.x, 225, center.z), 140, 0x10b981);
+    this.voxelWorld.debris.burstIncursionEnergy(portalPos, 24, 35);
     this.callbacks.onIncursionStateChange?.(true);
   }
 
@@ -640,100 +674,167 @@ export class ToolManager {
     const rig = inc.rig;
 
     let skyIntensity = 1.0;
-    if (inc.age < INCURSION_RIFT_END_SEC) {
-      skyIntensity = Math.min(1, inc.age / 1.8);
-    } else if (inc.age > INCURSION_IMPACT_SEC + 1.0) {
-      const fadeT = (inc.age - (INCURSION_IMPACT_SEC + 1.0)) / (INCURSION_TOTAL_SEC - INCURSION_IMPACT_SEC - 1.0);
+    if (inc.age < INCURSION_PORTAL_OPEN_SEC) {
+      skyIntensity = Math.min(0.72, (inc.age / INCURSION_PORTAL_OPEN_SEC) * 0.72);
+    } else if (inc.age < INCURSION_IMPACT_SEC) {
+      const ramp = (inc.age - INCURSION_PORTAL_OPEN_SEC) / (INCURSION_IMPACT_SEC - INCURSION_PORTAL_OPEN_SEC);
+      skyIntensity = 0.72 + Math.min(1, ramp) * 0.28;
+    } else if (inc.age > INCURSION_IMPACT_SEC + 1.2) {
+      const fadeT = (inc.age - (INCURSION_IMPACT_SEC + 1.2)) / (INCURSION_TOTAL_SEC - INCURSION_IMPACT_SEC - 1.2);
       skyIntensity = Math.max(0, 1 - fadeT);
     }
     this.callbacks.onIncursionIntensity?.(skyIntensity);
 
-    rig.riftRings[0].rotation.y += realDt * 1.4;
-    rig.riftRings[1].rotation.y -= realDt * 1.05;
-    rig.riftRings[2].rotation.y += realDt * 0.72;
-    rig.invertedWorld.rotation.y += realDt * 0.22;
+    rig.portalUniforms.uTime.value += realDt;
+    rig.portalRings[0].rotation.z += realDt * 1.45;
+    rig.portalRings[1].rotation.z -= realDt * 0.95;
+    rig.portalRings[2].rotation.z += realDt * 0.65;
+    rig.portalRings[3].rotation.z -= realDt * 0.42;
+    rig.portalShards.rotation.z += realDt * 0.35;
 
-    if (inc.age < INCURSION_RIFT_END_SEC) {
-      const t = inc.age / INCURSION_RIFT_END_SEC;
+    if (inc.age < INCURSION_PORTAL_OPEN_SEC) {
+      const t = inc.age / INCURSION_PORTAL_OPEN_SEC;
       const ease = 1 - Math.pow(1 - t, 3);
-      rig.riftGroup.scale.setScalar(0.15 + ease * 0.95);
-      rig.invertedWorld.scale.setScalar(0.08 + ease * 0.92);
-      rig.invertedWorld.position.y = 255 - ease * 35;
-      for (const b of rig.lightningBolts) b.visible = t > 0.35;
-    } else if (inc.age < INCURSION_IMPACT_SEC) {
-      const t = (inc.age - INCURSION_RIFT_END_SEC) / (INCURSION_IMPACT_SEC - INCURSION_RIFT_END_SEC);
-      const descent = t * t * 0.65 + t * 0.35;
-      const curY = 220 - descent * 174;
-      rig.invertedWorld.position.y = curY;
-      rig.invertedWorld.scale.setScalar(1.0 + descent * 0.22);
-      rig.riftGroup.position.y = curY + 26;
+      rig.portalGroup.visible = true;
+      rig.portalGroup.scale.setScalar(0.03 + ease * 0.97);
+      rig.portalUniforms.uOpacity.value = Math.min(1, t * 2.2);
+      rig.invertedWorld.visible = false;
 
-      if (simDt > 0) {
-        this.voxelWorld.applyIncursionShear(inc.center, curY - 12, 118, 0.35 + descent * 0.95, simDt);
+      inc.sparkTimer -= simDt;
+      if (simDt > 0 && inc.sparkTimer <= 0) {
+        inc.sparkTimer = 0.22;
+        this.voxelWorld.debris.burstIncursionEnergy(inc.portalPos, 6, 40 + ease * 110);
+      }
+    } else if (inc.age < INCURSION_EMERGE_END_SEC) {
+      rig.portalGroup.visible = true;
+      rig.portalGroup.scale.setScalar(1.0 + 0.03 * Math.sin(inc.age * 4.5));
+      rig.portalUniforms.uOpacity.value = 1.0;
+
+      const t = (inc.age - INCURSION_PORTAL_OPEN_SEC) / (INCURSION_EMERGE_END_SEC - INCURSION_PORTAL_OPEN_SEC);
+      const smooth = t * t * (3 - 2 * t);
+      rig.invertedWorld.visible = true;
+      rig.invertedWorld.position.lerpVectors(inc.emergeStartPos, inc.emergeEndPos, smooth);
+      rig.invertedWorld.rotation.y += realDt * 0.06;
+
+      inc.sparkTimer -= simDt;
+      if (simDt > 0 && inc.sparkTimer <= 0) {
+        inc.sparkTimer = 0.16;
+        this.voxelWorld.debris.burstIncursionEnergy(inc.portalPos, 10, 145);
+      }
+    } else if (inc.age < INCURSION_IMPACT_SEC) {
+      if (!inc.clipCleared) {
+        inc.clipCleared = true;
+        rig.invertedWorldMat.clippingPlanes = [];
+      }
+
+      if (inc.age < INCURSION_PORTAL_CLOSE_SEC) {
+        const ct = (inc.age - INCURSION_EMERGE_END_SEC) / (INCURSION_PORTAL_CLOSE_SEC - INCURSION_EMERGE_END_SEC);
+        const closeEase = 1 - ct * ct;
+        rig.portalGroup.scale.setScalar(Math.max(0.01, closeEase));
+        rig.portalUniforms.uOpacity.value = Math.max(0, closeEase);
+        rig.portalGroup.visible = true;
+      } else {
+        rig.portalGroup.visible = false;
+      }
+
+      const t = (inc.age - INCURSION_EMERGE_END_SEC) / (INCURSION_IMPACT_SEC - INCURSION_EMERGE_END_SEC);
+      const horizT = Math.min(1, t / 0.52);
+      const horizEase = 1 - Math.pow(1 - horizT, 2);
+      const cx = inc.emergeEndPos.x + (inc.hoverPos.x - inc.emergeEndPos.x) * horizEase;
+      const cz = inc.emergeEndPos.z + (inc.hoverPos.z - inc.emergeEndPos.z) * horizEase;
+
+      const dropT = Math.max(0, (t - 0.12) / 0.88);
+      const dropEase = dropT * dropT * 0.55 + dropT * 0.45;
+      const curY = inc.emergeEndPos.y * (1 - dropEase) + 46 * dropEase;
+
+      rig.invertedWorld.visible = true;
+      rig.invertedWorld.position.set(cx, curY, cz);
+      rig.invertedWorld.rotation.y += realDt * 0.08;
+
+      const shearActive = t > 0.22;
+      for (const b of rig.lightningBolts) b.visible = shearActive;
+
+      if (shearActive && simDt > 0) {
+        const shearIntensity = (t - 0.22) / 0.78;
+        this.voxelWorld.applyIncursionShear(
+          new THREE.Vector3(cx, 0, cz),
+          curY - 18,
+          128,
+          0.25 + shearIntensity * 0.95,
+          simDt
+        );
         inc.ringTimer -= simDt;
         if (inc.ringTimer <= 0) {
-          inc.ringTimer = 0.65;
-          this.voxelWorld.debris.spawnShockwave(new THREE.Vector3(inc.center.x, 4, inc.center.z), 95 + descent * 55, Math.random() < 0.5 ? 0x10b981 : 0xef4444);
+          inc.ringTimer = 0.7;
+          this.voxelWorld.debris.spawnShockwave(
+            new THREE.Vector3(cx, 4, cz),
+            90 + shearIntensity * 65,
+            Math.random() < 0.5 ? 0x10b981 : 0xef4444
+          );
         }
       }
     } else {
+      rig.portalGroup.visible = false;
       if (!inc.impacted) {
         inc.impacted = true;
         rig.impactFlash.visible = true;
-        rig.impactFlash.position.set(0, 26, 0);
-        this.voxelWorld.debris.spawnShockwave(new THREE.Vector3(inc.center.x, 6, inc.center.z), 195, 0x10b981);
-        this.voxelWorld.debris.spawnShockwave(new THREE.Vector3(inc.center.x, 12, inc.center.z), 155, 0xef4444);
-        this.voxelWorld.debris.burstIncursionEnergy(new THREE.Vector3(inc.center.x, 22, inc.center.z), 48, 72);
+        rig.impactFlash.position.set(inc.center.x, 28, inc.center.z);
+        this.voxelWorld.debris.spawnShockwave(new THREE.Vector3(inc.center.x, 6, inc.center.z), 210, 0x10b981);
+        this.voxelWorld.debris.spawnShockwave(new THREE.Vector3(inc.center.x, 12, inc.center.z), 170, 0xef4444);
+        this.voxelWorld.debris.burstIncursionEnergy(new THREE.Vector3(inc.center.x, 24, inc.center.z), 56, 85);
 
         const impactOffsets: [number, number, number][] = [
           [0, 12, 0],
-          [34, 14, 18],
-          [-36, 14, 22],
-          [24, 12, -32],
-          [-28, 12, -26],
-          [0, 16, 42],
+          [38, 14, 22],
+          [-40, 14, 24],
+          [30, 12, -34],
+          [-32, 12, -28],
+          [0, 16, 48],
+          [56, 12, -6],
+          [-56, 12, -4],
         ];
         for (const [ox, oy, oz] of impactOffsets) {
-          this.voxelWorld.carveSphere(new THREE.Vector3(inc.center.x + ox, oy, inc.center.z + oz), 21, 32, {
+          this.voxelWorld.carveSphere(new THREE.Vector3(inc.center.x + ox, oy, inc.center.z + oz), 22, 30, {
             fireVfx: true,
             scorch: true,
             shockColor: ox >= 0 ? 0x10b981 : 0xef4444,
-            maxDebrisSpawn: 75,
+            maxDebrisSpawn: 68,
           });
         }
       }
 
       const postT = (inc.age - INCURSION_IMPACT_SEC) / (INCURSION_TOTAL_SEC - INCURSION_IMPACT_SEC);
       const flashMat = rig.impactFlash.material as THREE.MeshBasicMaterial;
-      if (postT < 0.4) {
-        const ft = postT / 0.4;
+      if (postT < 0.35) {
+        const ft = postT / 0.35;
         rig.impactFlash.visible = true;
-        rig.impactFlash.scale.setScalar(1.0 + ft * 2.8);
+        rig.impactFlash.scale.setScalar(1.0 + ft * 3.0);
         flashMat.opacity = 0.88 * (1 - ft);
       } else {
         rig.impactFlash.visible = false;
       }
 
-      const shrink = Math.max(0.01, 1.22 * (1 - postT));
+      const shrink = Math.max(0.01, 1.0 - postT);
       rig.invertedWorld.scale.setScalar(shrink);
-      rig.invertedWorld.position.y = 46 + postT * 110;
-      rig.riftGroup.scale.setScalar(Math.max(0.01, 1 - postT));
-      for (const b of rig.lightningBolts) b.visible = postT < 0.25;
+      rig.invertedWorld.position.y = 46 - postT * 28;
+      for (const b of rig.lightningBolts) b.visible = postT < 0.22;
     }
 
-    const worldY = rig.invertedWorld.position.y;
+    const wx = rig.invertedWorld.position.x;
+    const wy = rig.invertedWorld.position.y;
+    const wz = rig.invertedWorld.position.z;
     for (let i = 0; i < rig.lightningBolts.length; i++) {
       const bolt = rig.lightningBolts[i];
       if (!bolt.visible) continue;
       const ang = (i / rig.lightningBolts.length) * Math.PI * 2 + inc.age * 1.1;
-      const rad = 28 + ((i * 23) % 68);
-      const gx = Math.cos(ang) * rad;
-      const gz = Math.sin(ang) * rad;
+      const rad = 28 + ((i * 23) % 72);
+      const gx = wx + Math.cos(ang) * rad;
+      const gz = wz + Math.sin(ang) * rad;
       for (let s = 0; s < bolt.children.length; s++) {
         const frac = s / (bolt.children.length - 1);
-        const y = worldY - 12 - frac * Math.max(20, worldY - 14);
-        const jx = Math.round((Math.random() - 0.5) * 14 / 3) * 3;
-        const jz = Math.round((Math.random() - 0.5) * 14 / 3) * 3;
+        const y = wy - 14 - frac * Math.max(18, wy - 16);
+        const jx = Math.round(((Math.random() - 0.5) * 14) / 3) * 3;
+        const jz = Math.round(((Math.random() - 0.5) * 14) / 3) * 3;
         bolt.children[s].position.set(gx + jx, Math.max(2, y), gz + jz);
       }
     }
