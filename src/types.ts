@@ -4,7 +4,8 @@ export type ToolId =
   | 'meteor'
   | 'tornado'
   | 'purple'
-  | 'laserc4';
+  | 'laserc4'
+  | 'incursion';
 
 export type ProjectileKind = 'breacher' | 'boulder' | 'wreckingball' | 'container' | 'bowling';
 

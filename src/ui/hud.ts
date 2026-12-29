@@ -15,6 +15,7 @@ const ACTION_TOOLS: ToolDef[] = [
   { id: 'tornado', key: '3', icon: './ui/icon_tornado.png', label: 'Tornado' },
   { id: 'purple', key: '4', icon: './ui/icon_purple.png', label: 'Purple' },
   { id: 'laserc4', key: '5', icon: './ui/icon_laser.png', label: 'Laser' },
+  { id: 'incursion', key: '6', icon: './ui/icon_incursion.png', label: 'Incursion' },
 ];
 
 export class SandboxHUD {
@@ -33,6 +34,7 @@ export class SandboxHUD {
   private settingsOpen = false;
   private c4Count = 0;
   private tornadoCount = 0;
+  private incursionActive = false;
 
   constructor(root: HTMLElement, app: SandboxApp) {
     this.root = root;
@@ -198,6 +200,11 @@ export class SandboxHUD {
     if (this.activeTool === 'tornado') this.renderSubpanel();
   }
 
+  public setIncursionActive(active: boolean): void {
+    this.incursionActive = active;
+    if (this.activeTool === 'incursion') this.renderSubpanel();
+  }
+
   private toggleSettings(open: boolean): void {
     this.settingsOpen = open;
     this.settingsPanelEl.classList.toggle('hidden', !open);
@@ -217,6 +224,7 @@ export class SandboxHUD {
   private resetIsland(): void {
     this.c4Count = 0;
     this.tornadoCount = 0;
+    this.incursionActive = false;
     this.app.resetIsland();
     this.renderSubpanel();
   }
@@ -326,6 +334,22 @@ export class SandboxHUD {
       });
       this.subBarEl.querySelector('#btn-detonate-c4')?.addEventListener('click', () => {
         this.app.tools.detonateAllC4();
+      });
+      return;
+    }
+
+    if (this.activeTool === 'incursion') {
+      this.subBarEl.classList.remove('hidden');
+      this.subBarEl.innerHTML = this.incursionActive
+        ? `<button class="px-btn danger" id="btn-incursion-abort">Abort</button>`
+        : `<button class="px-btn warm" id="btn-incursion-trigger">
+             <img class="px-icon px-icon-16" src="./ui/icon_incursion.png" alt="Incursion" />Trigger
+           </button>`;
+      this.subBarEl.querySelector('#btn-incursion-trigger')?.addEventListener('click', () => {
+        this.app.tools.triggerIncursionAtCenter();
+      });
+      this.subBarEl.querySelector('#btn-incursion-abort')?.addEventListener('click', () => {
+        this.app.tools.abortIncursion();
       });
       return;
     }

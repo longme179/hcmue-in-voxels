@@ -67,6 +67,26 @@ export class SceneAtmosphere {
   private currentQuality: QualityPreset = 'medium';
   private elapsed = 0;
 
+  private baseTopColor = new THREE.Color(0x212454);
+  private baseMidColor = new THREE.Color(0xe27245);
+  private baseBottomColor = new THREE.Color(0x462642);
+  private baseSunColor = new THREE.Color(0xff9b42);
+  private baseSunLightColor = new THREE.Color(0xff954d);
+  private baseFogColor = new THREE.Color(0xc2705e);
+  private baseCloudColor = new THREE.Color(0xffc2a3);
+  private baseSunIntensity = 2.05;
+  private baseFogDensity = 0.0003;
+  private baseStarIntensity = 0.25;
+  private incursionIntensity = 0;
+
+  private readonly incTopColor = new THREE.Color(0x1f0524);
+  private readonly incMidColor = new THREE.Color(0xb91c1c);
+  private readonly incBottomColor = new THREE.Color(0x3b0718);
+  private readonly incSunColor = new THREE.Color(0x34d399);
+  private readonly incSunLightColor = new THREE.Color(0xff4d4d);
+  private readonly incFogColor = new THREE.Color(0x7f1d1d);
+  private readonly incCloudColor = new THREE.Color(0xd96b75);
+
   constructor(scene: THREE.Scene, renderer: THREE.WebGLRenderer) {
     this.scene = scene;
     this.renderer = renderer;
@@ -84,7 +104,7 @@ export class SceneAtmosphere {
       uStarIntensity: { value: 0.0 },
     };
 
-    const skyGeo = new THREE.SphereGeometry(3200, 28, 18);
+    const skyGeo = new THREE.SphereGeometry(2800, 28, 18);
     const skyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
@@ -366,74 +386,97 @@ export class SceneAtmosphere {
   public setLighting(mode: LightingMode): void {
     this.currentLighting = mode;
     if (mode === 'day') {
-      this.skyUniforms.uTopColor.value.setHex(0x1f62b5);
-      this.skyUniforms.uMidColor.value.setHex(0x8ec6f2);
-      this.skyUniforms.uBottomColor.value.setHex(0xd4e7f7);
+      this.baseTopColor.setHex(0x1f62b5);
+      this.baseMidColor.setHex(0x8ec6f2);
+      this.baseBottomColor.setHex(0xd4e7f7);
       this.skyUniforms.uSunDir.value.set(0.55, 0.72, 0.42).normalize();
-      this.skyUniforms.uSunColor.value.setHex(0xfff5db);
-      this.skyUniforms.uStarIntensity.value = 0.0;
+      this.baseSunColor.setHex(0xfff5db);
+      this.baseStarIntensity = 0.0;
 
       this.sunLight.position.set(220, 310, 180);
-      this.sunLight.color.setHex(0xfff4df);
-      this.sunLight.intensity = 1.9;
+      this.baseSunLightColor.setHex(0xfff4df);
+      this.baseSunIntensity = 1.9;
       this.hemiLight.color.setHex(0xb8e0ff);
       this.hemiLight.groundColor.setHex(0x695544);
       this.hemiLight.intensity = 0.65;
       this.underRimLight.color.setHex(0x7fb4e8);
       this.underRimLight.intensity = 0.48;
-      this.cloudMat.color.setHex(0xffffff);
+      this.baseCloudColor.setHex(0xffffff);
       this.cloudMat.opacity = 0.9;
-      (this.scene.fog as THREE.FogExp2).color.setHex(0xb8dbf4);
-      (this.scene.fog as THREE.FogExp2).density = 0.00022;
+      this.baseFogColor.setHex(0xb8dbf4);
+      this.baseFogDensity = 0.00022;
       this.renderer.toneMappingExposure = 0.96;
       for (const pl of this.nightAccentLights) pl.intensity = 0;
     } else if (mode === 'sunset') {
-      this.skyUniforms.uTopColor.value.setHex(0x212454);
-      this.skyUniforms.uMidColor.value.setHex(0xe27245);
-      this.skyUniforms.uBottomColor.value.setHex(0x462642);
+      this.baseTopColor.setHex(0x212454);
+      this.baseMidColor.setHex(0xe27245);
+      this.baseBottomColor.setHex(0x462642);
       this.skyUniforms.uSunDir.value.set(-0.78, 0.22, -0.58).normalize();
-      this.skyUniforms.uSunColor.value.setHex(0xff9b42);
-      this.skyUniforms.uStarIntensity.value = 0.25;
+      this.baseSunColor.setHex(0xff9b42);
+      this.baseStarIntensity = 0.25;
 
       this.sunLight.position.set(-300, 120, -230);
-      this.sunLight.color.setHex(0xff954d);
-      this.sunLight.intensity = 2.05;
+      this.baseSunLightColor.setHex(0xff954d);
+      this.baseSunIntensity = 2.05;
       this.hemiLight.color.setHex(0xf49d7a);
       this.hemiLight.groundColor.setHex(0x36263d);
       this.hemiLight.intensity = 0.58;
       this.underRimLight.color.setHex(0xc46772);
       this.underRimLight.intensity = 0.36;
-      this.cloudMat.color.setHex(0xffc2a3);
+      this.baseCloudColor.setHex(0xffc2a3);
       this.cloudMat.opacity = 0.88;
-      (this.scene.fog as THREE.FogExp2).color.setHex(0xc2705e);
-      (this.scene.fog as THREE.FogExp2).density = 0.0003;
+      this.baseFogColor.setHex(0xc2705e);
+      this.baseFogDensity = 0.0003;
       this.renderer.toneMappingExposure = 0.98;
       for (const pl of this.nightAccentLights) pl.intensity = 180;
     } else {
-      this.skyUniforms.uTopColor.value.setHex(0x030610);
-      this.skyUniforms.uMidColor.value.setHex(0x0a1328);
-      this.skyUniforms.uBottomColor.value.setHex(0x040814);
+      this.baseTopColor.setHex(0x030610);
+      this.baseMidColor.setHex(0x0a1328);
+      this.baseBottomColor.setHex(0x040814);
       this.skyUniforms.uSunDir.value.set(0.35, 0.55, -0.75).normalize();
-      this.skyUniforms.uSunColor.value.setHex(0x88b4ff);
-      this.skyUniforms.uStarIntensity.value = 1.0;
+      this.baseSunColor.setHex(0x88b4ff);
+      this.baseStarIntensity = 1.0;
 
       this.sunLight.position.set(170, 250, -250);
-      this.sunLight.color.setHex(0x6d99e8);
-      this.sunLight.intensity = 0.32;
+      this.baseSunLightColor.setHex(0x6d99e8);
+      this.baseSunIntensity = 0.32;
       this.hemiLight.color.setHex(0x1b305c);
       this.hemiLight.groundColor.setHex(0x0d0b17);
       this.hemiLight.intensity = 0.28;
       this.underRimLight.color.setHex(0x284b8a);
       this.underRimLight.intensity = 0.22;
-      this.cloudMat.color.setHex(0x263859);
+      this.baseCloudColor.setHex(0x263859);
       this.cloudMat.opacity = 0.72;
-      (this.scene.fog as THREE.FogExp2).color.setHex(0x081022);
-      (this.scene.fog as THREE.FogExp2).density = 0.00034;
+      this.baseFogColor.setHex(0x081022);
+      this.baseFogDensity = 0.00034;
       this.renderer.toneMappingExposure = 1.0;
       for (const pl of this.nightAccentLights) pl.intensity = 420;
     }
+    this.applyIncursionBlend();
     this.applyEnvIntensity();
     this.markShadowsDirty();
+  }
+
+  public setIncursionIntensity(amount: number): void {
+    const clamped = Math.max(0, Math.min(1, amount));
+    if (Math.abs(clamped - this.incursionIntensity) < 0.002) return;
+    this.incursionIntensity = clamped;
+    this.applyIncursionBlend();
+  }
+
+  private applyIncursionBlend(): void {
+    const t = this.incursionIntensity;
+    this.skyUniforms.uTopColor.value.copy(this.baseTopColor).lerp(this.incTopColor, t);
+    this.skyUniforms.uMidColor.value.copy(this.baseMidColor).lerp(this.incMidColor, t);
+    this.skyUniforms.uBottomColor.value.copy(this.baseBottomColor).lerp(this.incBottomColor, t);
+    this.skyUniforms.uSunColor.value.copy(this.baseSunColor).lerp(this.incSunColor, t);
+    this.skyUniforms.uStarIntensity.value = this.baseStarIntensity + (0.65 - this.baseStarIntensity) * t;
+    this.sunLight.color.copy(this.baseSunLightColor).lerp(this.incSunLightColor, t);
+    this.sunLight.intensity = this.baseSunIntensity + (2.35 - this.baseSunIntensity) * t;
+    this.cloudMat.color.copy(this.baseCloudColor).lerp(this.incCloudColor, t);
+    const fog = this.scene.fog as THREE.FogExp2;
+    fog.color.copy(this.baseFogColor).lerp(this.incFogColor, t);
+    fog.density = this.baseFogDensity + (0.00042 - this.baseFogDensity) * t;
   }
 
   public markShadowsDirty(): void {
@@ -473,6 +516,7 @@ export class SceneAtmosphere {
   }
 
   public render(camera: THREE.PerspectiveCamera): void {
+    this.skyMesh.position.copy(camera.position);
     this.renderer.render(this.scene, camera);
   }
 

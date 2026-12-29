@@ -310,7 +310,7 @@ export class VoxelWorld {
   }
 
   private buildPhysicsWorld(): void {
-    this.world = new RAPIER.World({ x: 0, y: -34.0, z: 0 });
+    this.world = new RAPIER.World({ x: 0, y: -23.5, z: 0 });
     this.islandBody = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(0, 0, 0));
   }
 
@@ -712,12 +712,12 @@ export class VoxelWorld {
     mesh.userData.dynamicVoxelId = id;
     this.dynamicBodiesRoot.add(mesh);
 
-    const mass = Math.max(8, Math.min(4800, island.solidCount * voxelSize * voxelSize * voxelSize * 1.75));
+    const mass = Math.max(8, Math.min(4200, island.solidCount * voxelSize * voxelSize * voxelSize * 1.45));
     const desc = RAPIER.RigidBodyDesc.dynamic()
       .setTranslation(worldCenter.x, worldCenter.y, worldCenter.z)
       .setRotation({ x: worldQuat.x, y: worldQuat.y, z: worldQuat.z, w: worldQuat.w })
-      .setLinearDamping(0.18)
-      .setAngularDamping(0.36);
+      .setLinearDamping(0.14)
+      .setAngularDamping(0.28);
     if (initialVel) {
       desc.setLinvel(initialVel.x, initialVel.y, initialVel.z);
     }
@@ -766,8 +766,8 @@ export class VoxelWorld {
           this.world.createCollider(
             RAPIER.ColliderDesc.cuboid(chx, chy, chz)
               .setTranslation(ccx, ccy, ccz)
-              .setFriction(0.88)
-              .setRestitution(0.04)
+              .setFriction(0.84)
+              .setRestitution(0.06)
               .setDensity(Math.max(0.35, mass / Math.max(0.5, 8 * halfX * halfY * halfZ))),
             body
           );
@@ -1426,6 +1426,54 @@ export class VoxelWorld {
         true
       );
       dyn.body.applyTorqueImpulse({ x: nx * mass * dt * 8, y: mass * dt * 16 * fall, z: nz * mass * dt * 8 }, true);
+    }
+  }
+
+  public applyIncursionShear(center: THREE.Vector3, worldY: number, radius: number, intensity: number, dt: number): void {
+    this.debris.liftVoxelsForIncursion(center.x, worldY, center.z, radius * 1.25, 18 * intensity, dt);
+
+    if (Math.random() < dt * (4.5 + intensity * 7.5)) {
+      const ang = Math.random() * Math.PI * 2;
+      const rr = Math.sqrt(Math.random()) * radius * 0.82;
+      const bx = center.x + Math.cos(ang) * rr;
+      const bz = center.z + Math.sin(ang) * rr;
+      const by = 4 + Math.random() * 26;
+      const pt = new THREE.Vector3(bx, by, bz);
+      this.carveSphere(pt, 5.5 + intensity * 5.0, 18, {
+        fireVfx: false,
+        scorch: false,
+        shockColor: Math.random() < 0.5 ? 0x10b981 : 0xef4444,
+        maxDebrisSpawn: 36,
+      });
+      this.debris.burstIncursionEnergy(pt, 5, 6);
+    }
+
+    for (const dyn of this.dynamicBodies.values()) {
+      if (dyn.removed) continue;
+      const pos = dyn.mesh.position;
+      const dx = center.x - pos.x;
+      const dz = center.z - pos.z;
+      const d = Math.hypot(dx, dz);
+      if (d > radius * 1.2 || pos.y > worldY - 8) continue;
+      const fall = Math.max(0.15, 1 - d / (radius * 1.2));
+      const mass = dyn.body.mass();
+      dyn.body.wakeUp();
+      dyn.body.applyImpulse(
+        {
+          x: (d > 2 ? (dx / d * 4 - dz / d * 9) : 0) * fall * mass * dt * 0.25,
+          y: (24.0 + 18.0 * intensity * fall) * mass * dt * 0.32,
+          z: (d > 2 ? (dz / d * 4 + dx / d * 9) : 0) * fall * mass * dt * 0.25,
+        },
+        true
+      );
+      dyn.body.applyTorqueImpulse(
+        {
+          x: (Math.random() - 0.5) * mass * dt * 4,
+          y: mass * dt * 6 * fall,
+          z: (Math.random() - 0.5) * mass * dt * 4,
+        },
+        true
+      );
     }
   }
 

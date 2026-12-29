@@ -401,6 +401,143 @@ export function createOrbitalLaserVisual(): THREE.Group {
   return group;
 }
 
+export interface IncursionVisualRig {
+  group: THREE.Group;
+  invertedWorld: THREE.Group;
+  riftGroup: THREE.Group;
+  riftRings: THREE.InstancedMesh[];
+  lightningBolts: THREE.Group[];
+  impactFlash: THREE.InstancedMesh;
+}
+
+export function createIncursionVisual(): IncursionVisualRig {
+  const group = new THREE.Group();
+
+  const invertedWorld = new THREE.Group();
+  const blocks: { x: number; y: number; z: number; sx: number; sy: number; sz: number; col: number }[] = [];
+  const cell = 7.5;
+  const rad = 11;
+
+  for (let ix = -rad; ix <= rad; ix++) {
+    for (let iz = -rad; iz <= rad; iz++) {
+      const dist = Math.hypot(ix, iz);
+      const ang = Math.atan2(iz, ix);
+      const rim = rad - 1.1 + 1.4 * Math.sin(ang * 5 + 0.6) + 0.9 * Math.cos(ang * 9 - 0.5);
+      if (dist > rim) continue;
+
+      const norm = dist / Math.max(1, rim);
+      const thickness = Math.max(1, Math.round((1 - norm * norm) * 4.5));
+      const isFault = Math.abs(Math.sin(ix * 0.45 + iz * 0.35)) < 0.14;
+      const isDoomSeam = Math.abs(Math.cos(ix * 0.38 - iz * 0.52)) < 0.11;
+
+      const topH = thickness * cell;
+      blocks.push({
+        x: ix * cell,
+        y: topH * 0.5,
+        z: iz * cell,
+        sx: cell * 0.99,
+        sy: topH,
+        sz: cell * 0.99,
+        col: isDoomSeam ? 0x10b981 : isFault ? 0xdc2626 : (ix + iz) % 2 === 0 ? 0x2a1426 : 0x3f1d2e,
+      });
+
+      if (norm < 0.84) {
+        const hHash = Math.abs(Math.sin(ix * 12.9898 + iz * 78.233) * 43758.5453) % 1;
+        if (hHash > 0.34) {
+          const towerH = (1.5 + Math.pow(hHash, 2) * 5.2) * cell * (1.1 - norm * 0.5);
+          const towerCol =
+            isDoomSeam && hHash > 0.72
+              ? 0x34d399
+              : isFault && hHash > 0.65
+                ? 0xef4444
+                : hHash > 0.78
+                  ? 0x6b2140
+                  : hHash > 0.55
+                    ? 0x451a2e
+                    : 0x271222;
+          blocks.push({
+            x: ix * cell,
+            y: -towerH * 0.5,
+            z: iz * cell,
+            sx: cell * (0.72 + (hHash % 0.24)),
+            sy: towerH,
+            sz: cell * (0.72 + ((hHash * 3.1) % 0.24)),
+            col: towerCol,
+          });
+        }
+      }
+    }
+  }
+
+  const worldMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.75,
+    metalness: 0.12,
+    emissive: new THREE.Color(0x280614),
+    emissiveIntensity: 0.65,
+  });
+  const worldInst = new THREE.InstancedMesh(VOXEL_UNIT_BOX, worldMat, Math.max(1, blocks.length));
+  const dummy = new THREE.Object3D();
+  const col = new THREE.Color();
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    dummy.position.set(b.x, b.y, b.z);
+    dummy.scale.set(b.sx, b.sy, b.sz);
+    dummy.updateMatrix();
+    worldInst.setMatrixAt(i, dummy.matrix);
+    col.setHex(b.col);
+    worldInst.setColorAt(i, col);
+  }
+  worldInst.instanceMatrix.needsUpdate = true;
+  if (worldInst.instanceColor) worldInst.instanceColor.needsUpdate = true;
+  invertedWorld.add(worldInst);
+  group.add(invertedWorld);
+
+  const riftGroup = new THREE.Group();
+  const riftRings: THREE.InstancedMesh[] = [
+    buildVoxelRingInstanced(14, 5.2, [0x10b981, 0x6ee7b7, 0x34d399], 0.92),
+    buildVoxelRingInstanced(18, 5.8, [0xdc2626, 0xfb7185, 0xef4444], 0.78),
+    buildVoxelRingInstanced(22, 6.2, [0x7e22ce, 0x10b981, 0xb91c1c], 0.62),
+  ];
+  riftRings[0].rotation.x = 0.08;
+  riftRings[1].rotation.z = -0.1;
+  riftRings[2].rotation.x = -0.06;
+  for (const r of riftRings) riftGroup.add(r);
+  group.add(riftGroup);
+
+  const lightningBolts: THREE.Group[] = [];
+  for (let i = 0; i < 10; i++) {
+    const boltGrp = new THREE.Group();
+    const isGreen = i % 2 === 0;
+    const boltMat = new THREE.MeshBasicMaterial({
+      color: isGreen ? 0x34d399 : 0xfb7185,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+    });
+    for (let s = 0; s < 8; s++) {
+      const seg = new THREE.Mesh(VOXEL_UNIT_BOX, boltMat);
+      seg.scale.set(2.4, 3.6, 2.4);
+      boltGrp.add(seg);
+    }
+    group.add(boltGrp);
+    lightningBolts.push(boltGrp);
+  }
+
+  const impactFlash = buildVoxelSphereInstanced(6, 11.0, [0xffffff, 0x6ee7b7, 0xfb7185, 0xdc2626], 0.0, true, 0.25);
+  impactFlash.visible = false;
+  group.add(impactFlash);
+
+  return {
+    group,
+    invertedWorld,
+    riftGroup,
+    riftRings,
+    lightningBolts,
+    impactFlash,
+  };
+}
+
 export function createC4Mesh(): THREE.Group {
   const group = new THREE.Group();
   const pack = new THREE.Mesh(

@@ -48,11 +48,11 @@ interface ShockRing {
   maxRadius: number;
 }
 
-const DEBRIS_GRAVITY_MPS2 = 38.0;
-const DEBRIS_AIR_DRAG_PER_SEC = 0.76;
-const DEBRIS_FLOOR_BOUNCE = 0.14;
-const DEBRIS_FLOOR_FRICTION = 0.44;
-const DEBRIS_WALL_BOUNCE = 0.22;
+const DEBRIS_GRAVITY_MPS2 = 25.0;
+const DEBRIS_AIR_DRAG_PER_SEC = 0.86;
+const DEBRIS_FLOOR_BOUNCE = 0.16;
+const DEBRIS_FLOOR_FRICTION = 0.48;
+const DEBRIS_WALL_BOUNCE = 0.24;
 const MERGE_CLUSTER_SIZE = 5;
 const MERGE_CELL_SIZE_M = 1.85;
 const MERGE_INTERVAL_SEC = 0.35;
@@ -358,6 +358,58 @@ export class VoxelDebrisPool {
       } else {
         const g = 0.58 + Math.random() * 0.22;
         p.cr = g * 1.03; p.cg = g; p.cb = g * 0.96;
+      }
+      this.tmpColor.setRGB(p.cr, p.cg, p.cb);
+      this.puffMesh.setColorAt(idx, this.tmpColor);
+    }
+    if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
+  }
+
+  public liftVoxelsForIncursion(cx: number, cy: number, cz: number, radius: number, strength: number, dt: number): void {
+    const rSq = radius * radius;
+    for (let i = 0; i < this.activeVoxCount; i++) {
+      const v = this.voxels[i];
+      const dx = cx - v.px;
+      const dz = cz - v.pz;
+      const dSq = dx * dx + dz * dz;
+      if (dSq > rSq || v.py > cy) continue;
+      const d = Math.sqrt(dSq);
+      const fall = 1 - d / radius;
+      v.settled = false;
+      v.vy += (DEBRIS_GRAVITY_MPS2 + strength * (0.45 + fall * 0.9)) * dt;
+      if (d > 2) {
+        const inv = 1 / d;
+        v.vx += (dx * inv * 6 - dz * inv * 12) * fall * dt;
+        v.vz += (dz * inv * 6 + dx * inv * 12) * fall * dt;
+      }
+    }
+  }
+
+  public burstIncursionEnergy(origin: THREE.Vector3, count: number, radius: number): void {
+    for (let i = 0; i < count; i++) {
+      const idx = this.allocatePuffSlot();
+      const p = this.puffs[idx];
+      p.active = true;
+      p.life = 0;
+      p.maxLife = 0.35 + Math.random() * 0.4;
+      p.px = origin.x + (Math.random() - 0.5) * radius * 1.5;
+      p.py = origin.y + (Math.random() - 0.3) * radius * 1.1;
+      p.pz = origin.z + (Math.random() - 0.5) * radius * 1.5;
+      const a = Math.random() * Math.PI * 2;
+      const spd = 8.0 + Math.random() * 18.0;
+      p.vx = Math.cos(a) * spd;
+      p.vy = 6.0 + Math.random() * 14.0;
+      p.vz = Math.sin(a) * spd;
+      p.scale = 1.1 + Math.random() * Math.min(3.4, radius * 0.18);
+      p.grow = 3.2;
+
+      const pick = Math.random();
+      if (pick < 0.42) {
+        p.cr = 0.12; p.cg = 0.95; p.cb = 0.58;
+      } else if (pick < 0.78) {
+        p.cr = 0.96; p.cg = 0.16; p.cb = 0.28;
+      } else {
+        p.cr = 0.96; p.cg = 0.94; p.cb = 1.0;
       }
       this.tmpColor.setRGB(p.cr, p.cg, p.cb);
       this.puffMesh.setColorAt(idx, this.tmpColor);

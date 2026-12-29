@@ -46,7 +46,10 @@ export class SandboxApp {
     this.cameraRig = new CameraRig(canvas);
     this.atmosphere = new SceneAtmosphere(this.scene, this.renderer);
     this.voxelWorld = new VoxelWorld(this.scene);
-    this.tools = new ToolManager(this.scene, canvas, this.cameraRig, this.voxelWorld, toolCallbacks);
+    this.tools = new ToolManager(this.scene, canvas, this.cameraRig, this.voxelWorld, {
+      ...toolCallbacks,
+      onIncursionIntensity: (amount) => this.atmosphere.setIncursionIntensity(amount),
+    });
 
     window.addEventListener('resize', this.handleResize);
   }
