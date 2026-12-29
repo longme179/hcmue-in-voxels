@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.DS_Store
+*.local
+.env
+.env.*
+*.pem
+*.key
+*.log
+vendor/HCMUE-in-3D/
+*.blend1
+__pycache__/
+*.pyc
