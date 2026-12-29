@@ -50,10 +50,10 @@ interface ActiveIncursion {
   rig: IncursionVisualRig;
   age: number;
   currentY: number;
+  portalCloseStartAge: number;
   clipCleared: boolean;
   crashed: boolean;
-  nextMilestoneIdx: number;
-  collisionTimer: number;
+  cleanupPassesLeft: number;
   sparkTimer: number;
   tmpPos: THREE.Vector3;
   tmpQuat: THREE.Quaternion;
@@ -72,16 +72,15 @@ const PURPLE_FUSE_TIME_SEC = 0.78;
 const PURPLE_LAUNCH_TIME_SEC = 1.05;
 const INCURSION_PORTAL_Y = 420;
 const INCURSION_EMERGE_START_Y = 506;
-const INCURSION_EMERGE_END_Y = 286;
-const INCURSION_FINAL_DECK_Y = 26;
+const INCURSION_CLIP_CLEAR_Y = 286;
+const INCURSION_BRAKE_START_Y = 28;
+const INCURSION_FINAL_DECK_Y = 20;
+const INCURSION_DESCENT_SPEED_MPS = 12.0;
 const INCURSION_YAW_RAD = THREE.MathUtils.degToRad(10);
-const INCURSION_FINAL_TILT_X = THREE.MathUtils.degToRad(3.6);
-const INCURSION_FINAL_TILT_Z = THREE.MathUtils.degToRad(-2.6);
-const INCURSION_PORTAL_OPEN_SEC = 4.0;
-const INCURSION_EMERGE_END_SEC = 13.0;
-const INCURSION_PORTAL_CLOSE_SEC = 16.5;
-const INCURSION_CRASH_END_SEC = 22.5;
-const INCURSION_MILESTONE_YS = [160, 105, 55, 32];
+const INCURSION_FINAL_TILT_X = THREE.MathUtils.degToRad(3.2);
+const INCURSION_FINAL_TILT_Z = THREE.MathUtils.degToRad(-2.2);
+const INCURSION_PORTAL_OPEN_SEC = 4.5;
+const INCURSION_PORTAL_CLOSE_DUR_SEC = 4.0;
 
 export class ToolManager {
   private scene: THREE.Scene;
@@ -624,16 +623,15 @@ export class ToolManager {
       rig,
       age: 0,
       currentY: INCURSION_EMERGE_START_Y,
+      portalCloseStartAge: -1,
       clipCleared: false,
       crashed: false,
-      nextMilestoneIdx: 0,
-      collisionTimer: 0,
+      cleanupPassesLeft: 3,
       sparkTimer: 0,
       tmpPos: startPos.clone(),
       tmpQuat: startQuat.clone(),
       tmpEuler: new THREE.Euler(0, INCURSION_YAW_RAD, 0, 'YXZ'),
     };
-    this.voxelWorld.debris.burstIncursionEnergy(new THREE.Vector3(0, INCURSION_PORTAL_Y, 0), 28, 85);
     this.callbacks.onIncursionStateChange?.('active');
   }
 
@@ -664,22 +662,23 @@ export class ToolManager {
     inc.age += simDt;
     const rig = inc.rig;
 
-    let skyIntensity = 1.0;
-    if (inc.age < INCURSION_PORTAL_OPEN_SEC) {
-      skyIntensity = Math.min(0.7, (inc.age / INCURSION_PORTAL_OPEN_SEC) * 0.7);
-    } else if (inc.age < INCURSION_CRASH_END_SEC - 4.0) {
-      const ramp = (inc.age - INCURSION_PORTAL_OPEN_SEC) / (INCURSION_CRASH_END_SEC - 4.0 - INCURSION_PORTAL_OPEN_SEC);
-      skyIntensity = 0.7 + Math.min(1, ramp) * 0.3;
-    }
+    const descentProgress = THREE.MathUtils.clamp(
+      (INCURSION_EMERGE_START_Y - inc.currentY) / (INCURSION_EMERGE_START_Y - INCURSION_FINAL_DECK_Y),
+      0,
+      1
+    );
+    const skyIntensity = inc.age < INCURSION_PORTAL_OPEN_SEC
+      ? (inc.age / INCURSION_PORTAL_OPEN_SEC) * 0.65
+      : 0.65 + descentProgress * 0.35;
     this.callbacks.onIncursionIntensity?.(skyIntensity);
 
     if (rig.portalGroup.visible) {
       rig.portalUniforms.uTime.value += realDt;
-      rig.portalRings[0].rotation.z += realDt * 1.15;
-      rig.portalRings[1].rotation.z -= realDt * 0.78;
-      rig.portalRings[2].rotation.z += realDt * 0.52;
-      rig.portalRings[3].rotation.z -= realDt * 0.34;
-      rig.portalShards.rotation.z += realDt * 0.28;
+      rig.portalRings[0].rotation.z += realDt * 0.9;
+      rig.portalRings[1].rotation.z -= realDt * 0.62;
+      rig.portalRings[2].rotation.z += realDt * 0.42;
+      rig.portalRings[3].rotation.z -= realDt * 0.28;
+      rig.portalShards.rotation.z += realDt * 0.22;
     }
 
     if (inc.age < INCURSION_PORTAL_OPEN_SEC) {
@@ -687,64 +686,57 @@ export class ToolManager {
       const ease = 1 - Math.pow(1 - t, 3);
       rig.portalGroup.visible = true;
       rig.portalGroup.scale.setScalar(0.02 + ease * 0.98);
-      rig.portalUniforms.uOpacity.value = Math.min(1, t * 2.1);
+      rig.portalUniforms.uOpacity.value = Math.min(1, t * 2.0);
       this.voxelWorld.mirrorIslandRoot.visible = false;
+      return;
+    }
 
-      inc.sparkTimer -= simDt;
-      if (simDt > 0 && inc.sparkTimer <= 0) {
-        inc.sparkTimer = 0.2;
-        const rimR = 60 + ease * 290;
-        const ang = Math.random() * Math.PI * 2;
-        this.voxelWorld.debris.burstIncursionEnergy(
-          new THREE.Vector3(Math.cos(ang) * rimR, INCURSION_PORTAL_Y - 6, Math.sin(ang) * rimR),
-          6,
-          28
-        );
+    if (!inc.crashed) {
+      if (simDt > 0) {
+        let speed = INCURSION_DESCENT_SPEED_MPS;
+        if (inc.currentY < INCURSION_BRAKE_START_Y) {
+          const brakeFrac = THREE.MathUtils.clamp(
+            (inc.currentY - INCURSION_FINAL_DECK_Y) / (INCURSION_BRAKE_START_Y - INCURSION_FINAL_DECK_Y),
+            0,
+            1
+          );
+          speed = INCURSION_DESCENT_SPEED_MPS * Math.max(0.14, brakeFrac);
+        }
+        inc.currentY = Math.max(INCURSION_FINAL_DECK_Y, inc.currentY - speed * simDt);
       }
-    } else if (inc.age < INCURSION_EMERGE_END_SEC) {
-      rig.portalGroup.visible = true;
-      rig.portalGroup.scale.setScalar(1.0 + 0.02 * Math.sin(inc.age * 4.2));
-      rig.portalUniforms.uOpacity.value = 1.0;
 
-      const t = (inc.age - INCURSION_PORTAL_OPEN_SEC) / (INCURSION_EMERGE_END_SEC - INCURSION_PORTAL_OPEN_SEC);
-      const smooth = t * t * (3 - 2 * t);
-      inc.currentY = INCURSION_EMERGE_START_Y + (INCURSION_EMERGE_END_Y - INCURSION_EMERGE_START_Y) * smooth;
-
-      this.voxelWorld.mirrorIslandRoot.visible = true;
-      inc.tmpPos.set(0, inc.currentY, 0);
-      inc.tmpEuler.set(0, INCURSION_YAW_RAD, 0, 'YXZ');
-      inc.tmpQuat.setFromEuler(inc.tmpEuler);
-      this.voxelWorld.setMirrorIslandPose(inc.tmpPos, inc.tmpQuat, true);
-
-      inc.sparkTimer -= simDt;
-      if (simDt > 0 && inc.sparkTimer <= 0) {
-        inc.sparkTimer = 0.14;
-        const ang = Math.random() * Math.PI * 2;
-        const rr = 140 + Math.random() * 195;
-        this.voxelWorld.debris.burstIncursionEnergy(
-          new THREE.Vector3(Math.cos(ang) * rr, INCURSION_PORTAL_Y - 4, Math.sin(ang) * rr),
-          8,
-          36
-        );
-      }
-    } else if (inc.age < INCURSION_CRASH_END_SEC) {
-      if (!inc.clipCleared) {
+      if (!inc.clipCleared && inc.currentY <= INCURSION_CLIP_CLEAR_Y) {
         inc.clipCleared = true;
+        inc.portalCloseStartAge = inc.age;
       }
 
-      if (inc.age < INCURSION_PORTAL_CLOSE_SEC) {
-        const ct = (inc.age - INCURSION_EMERGE_END_SEC) / (INCURSION_PORTAL_CLOSE_SEC - INCURSION_EMERGE_END_SEC);
-        const closeEase = 1 - ct * ct;
-        rig.portalGroup.scale.setScalar(Math.max(0.01, closeEase));
-        rig.portalUniforms.uOpacity.value = Math.max(0, closeEase);
+      if (!inc.clipCleared) {
         rig.portalGroup.visible = true;
-      } else {
-        rig.portalGroup.visible = false;
-      }
+        rig.portalGroup.scale.setScalar(1.0 + 0.015 * Math.sin(inc.age * 3.2));
+        rig.portalUniforms.uOpacity.value = 1.0;
 
-      const t = (inc.age - INCURSION_EMERGE_END_SEC) / (INCURSION_CRASH_END_SEC - INCURSION_EMERGE_END_SEC);
-      const ease = 1 - Math.pow(1 - t, 1.55);
-      inc.currentY = INCURSION_EMERGE_END_Y + (INCURSION_FINAL_DECK_Y - INCURSION_EMERGE_END_Y) * ease;
+        inc.sparkTimer -= simDt;
+        if (simDt > 0 && inc.sparkTimer <= 0) {
+          inc.sparkTimer = 0.22;
+          const ang = Math.random() * Math.PI * 2;
+          const rr = 160 + Math.random() * 185;
+          this.voxelWorld.debris.burstIncursionEnergy(
+            new THREE.Vector3(Math.cos(ang) * rr, INCURSION_PORTAL_Y - 4, Math.sin(ang) * rr),
+            4,
+            24
+          );
+        }
+      } else {
+        const closeT = (inc.age - inc.portalCloseStartAge) / INCURSION_PORTAL_CLOSE_DUR_SEC;
+        if (closeT < 1) {
+          const closeEase = 1 - closeT * closeT;
+          rig.portalGroup.visible = true;
+          rig.portalGroup.scale.setScalar(Math.max(0.01, closeEase));
+          rig.portalUniforms.uOpacity.value = Math.max(0, closeEase);
+        } else {
+          rig.portalGroup.visible = false;
+        }
+      }
 
       const tiltFrac = THREE.MathUtils.clamp((168 - inc.currentY) / (168 - INCURSION_FINAL_DECK_Y), 0, 1);
       const sTilt = tiltFrac * tiltFrac * (3 - 2 * tiltFrac);
@@ -752,94 +744,36 @@ export class ToolManager {
       inc.tmpEuler.set(INCURSION_FINAL_TILT_X * sTilt, INCURSION_YAW_RAD, INCURSION_FINAL_TILT_Z * sTilt, 'YXZ');
       inc.tmpQuat.setFromEuler(inc.tmpEuler);
       this.voxelWorld.mirrorIslandRoot.visible = true;
-      this.voxelWorld.setMirrorIslandPose(inc.tmpPos, inc.tmpQuat, false);
+      this.voxelWorld.setMirrorIslandPose(inc.tmpPos, inc.tmpQuat, !inc.clipCleared);
 
-      const boltsVisible = inc.currentY < 245 && inc.currentY > 36;
-      for (const b of rig.lightningBolts) b.visible = boltsVisible;
-
-      if (simDt > 0 && inc.currentY < 185) {
-        inc.collisionTimer -= simDt;
-        if (inc.collisionTimer <= 0) {
-          inc.collisionTimer = 0.065;
-          this.voxelWorld.stepIncursionIslandCollision(0.92 + 0.32 * tiltFrac);
+      if (simDt > 0) {
+        if (inc.currentY < 355 && inc.currentY > 42) {
+          const riseIn = THREE.MathUtils.clamp((355 - inc.currentY) / 115, 0, 1);
+          const fadeOut = THREE.MathUtils.clamp((inc.currentY - 42) / 55, 0, 1);
+          const antiGravStrength = riseIn * fadeOut;
+          this.voxelWorld.applySubtleReverseGravity(inc.currentY, antiGravStrength, simDt);
         }
 
-        while (
-          inc.nextMilestoneIdx < INCURSION_MILESTONE_YS.length &&
-          inc.currentY <= INCURSION_MILESTONE_YS[inc.nextMilestoneIdx]
-        ) {
-          const hitY = Math.max(8, inc.currentY * 0.45);
-          this.voxelWorld.debris.spawnShockwave(new THREE.Vector3(0, hitY, 0), 140 + inc.nextMilestoneIdx * 42, 0xf97316);
-          this.voxelWorld.debris.burstIncursionEnergy(new THREE.Vector3(0, hitY + 8, 0), 22, 95);
-          inc.nextMilestoneIdx++;
+        if (inc.currentY < 178) {
+          this.voxelWorld.stepIncursionIslandCollision(false);
         }
       }
-    } else {
-      rig.portalGroup.visible = false;
-      if (!inc.crashed) {
+
+      if (inc.currentY <= INCURSION_FINAL_DECK_Y + 0.01) {
         inc.crashed = true;
         inc.currentY = INCURSION_FINAL_DECK_Y;
         inc.tmpPos.set(0, INCURSION_FINAL_DECK_Y, 0);
         inc.tmpEuler.set(INCURSION_FINAL_TILT_X, INCURSION_YAW_RAD, INCURSION_FINAL_TILT_Z, 'YXZ');
         inc.tmpQuat.setFromEuler(inc.tmpEuler);
-        this.voxelWorld.setMirrorIslandPose(inc.tmpPos, inc.tmpQuat, false);
-
-        rig.impactFlash.visible = true;
-        rig.impactFlash.position.set(0, 26, 0);
-        this.voxelWorld.debris.spawnShockwave(new THREE.Vector3(0, 12, 0), 280, 0xf97316);
-        this.voxelWorld.debris.spawnShockwave(new THREE.Vector3(0, 20, 0), 210, 0xfbbf24);
-        this.voxelWorld.debris.burstIncursionEnergy(new THREE.Vector3(0, 24, 0), 48, 125);
+        this.voxelWorld.setMirrorIslandPose(inc.tmpPos, inc.tmpQuat, false, true);
+        this.voxelWorld.stepIncursionIslandCollision(true);
         this.callbacks.onIncursionStateChange?.('crashed');
       }
-
-      const postAge = inc.age - INCURSION_CRASH_END_SEC;
-      if (simDt > 0 && postAge < 0.7) {
-        inc.collisionTimer -= simDt;
-        if (inc.collisionTimer <= 0) {
-          inc.collisionTimer = 0.065;
-          this.voxelWorld.stepIncursionIslandCollision(0.75);
-        }
-      }
-
-      const flashMat = rig.impactFlash.material as THREE.MeshBasicMaterial;
-      if (postAge < 1.4) {
-        const ft = postAge / 1.4;
-        rig.impactFlash.visible = true;
-        rig.impactFlash.scale.setScalar(1.0 + ft * 3.4);
-        flashMat.opacity = 0.85 * (1 - ft);
-      } else {
-        rig.impactFlash.visible = false;
-      }
-
-      for (const b of rig.lightningBolts) b.visible = postAge < 0.45;
-
-      inc.sparkTimer -= simDt;
-      if (simDt > 0 && postAge >= 0.8 && inc.sparkTimer <= 0) {
-        inc.sparkTimer = 0.65;
-        const ang = Math.random() * Math.PI * 2;
-        const rr = 30 + Math.random() * 165;
-        this.voxelWorld.debris.burstIncursionEnergy(
-          new THREE.Vector3(Math.cos(ang) * rr, 10 + Math.random() * 24, Math.sin(ang) * rr),
-          3,
-          18
-        );
-      }
-    }
-
-    for (let i = 0; i < rig.lightningBolts.length; i++) {
-      const bolt = rig.lightningBolts[i];
-      if (!bolt.visible) continue;
-      const ang = (i / rig.lightningBolts.length) * Math.PI * 2 + inc.age * 0.9;
-      const rad = 45 + ((i * 37) % 155);
-      const gx = Math.cos(ang) * rad;
-      const gz = Math.sin(ang) * rad;
-      const topY = Math.max(24, inc.currentY - 12);
-      for (let s = 0; s < bolt.children.length; s++) {
-        const frac = s / (bolt.children.length - 1);
-        const y = topY * (1 - frac) + 4 * frac;
-        const jx = Math.round(((Math.random() - 0.5) * 18) / 3) * 3;
-        const jz = Math.round(((Math.random() - 0.5) * 18) / 3) * 3;
-        bolt.children[s].position.set(gx + jx, y, gz + jz);
+    } else {
+      rig.portalGroup.visible = false;
+      if (simDt > 0 && inc.cleanupPassesLeft > 0) {
+        inc.cleanupPassesLeft--;
+        this.voxelWorld.stepIncursionIslandCollision(true);
       }
     }
   }

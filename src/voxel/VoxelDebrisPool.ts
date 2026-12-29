@@ -365,6 +365,47 @@ export class VoxelDebrisPool {
     if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
   }
 
+  public applySubtleReverseGravity(
+    ceilingY: number,
+    strength: number,
+    dt: number,
+    isSolidWorld?: (wx: number, wy: number, wz: number) => boolean
+  ): void {
+    if (strength <= 0.01 || dt <= 0) return;
+    const liftAccel = DEBRIS_GRAVITY_MPS2 * (0.98 + 0.24 * strength);
+    const maxRise = 2.6 + 4.8 * strength;
+    const horizDamp = Math.pow(0.55, dt);
+
+    for (let i = 0; i < this.activeVoxCount; i++) {
+      const v = this.voxels[i];
+      if (v.py >= ceilingY - 4) continue;
+
+      if (v.settled) {
+        if (strength > 0.2 && Math.random() < dt * strength * 1.35) {
+          v.settled = false;
+          v.vy = 0.6 + Math.random() * 1.4;
+          v.rvx = (Math.random() - 0.5) * 1.2;
+          v.rvy = (Math.random() - 0.5) * 1.2;
+          v.rvz = (Math.random() - 0.5) * 1.2;
+        } else {
+          continue;
+        }
+      }
+
+      if (isSolidWorld && isSolidWorld(v.px, v.py + v.size * 0.65, v.pz)) {
+        v.vy = Math.min(0, v.vy);
+        continue;
+      }
+
+      v.vy += liftAccel * dt;
+      if (v.vy > maxRise) {
+        v.vy += (maxRise - v.vy) * Math.min(1, dt * 3.5);
+      }
+      v.vx *= horizDamp;
+      v.vz *= horizDamp;
+    }
+  }
+
   public burstIncursionEnergy(origin: THREE.Vector3, count: number, radius: number): void {
     for (let i = 0; i < count; i++) {
       const idx = this.allocatePuffSlot();

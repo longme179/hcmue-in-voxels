@@ -410,8 +410,6 @@ export interface IncursionVisualRig {
   };
   portalRings: THREE.InstancedMesh[];
   portalShards: THREE.InstancedMesh;
-  lightningBolts: THREE.Group[];
-  impactFlash: THREE.InstancedMesh;
 }
 
 function buildPortalRingXY(radiusVox: number, cellSize: number, colors: number[], opacity: number, jitterAmt = 0): THREE.InstancedMesh {
@@ -560,38 +558,12 @@ export function createIncursionVisual(): IncursionVisualRig {
   portalGroup.add(portalShards);
   group.add(portalGroup);
 
-  const lightningBolts: THREE.Group[] = [];
-  for (let i = 0; i < 12; i++) {
-    const boltGrp = new THREE.Group();
-    const pick = i % 3;
-    const boltMat = new THREE.MeshBasicMaterial({
-      color: pick === 0 ? 0xfbbf24 : pick === 1 ? 0xf97316 : 0xea580c,
-      transparent: true,
-      opacity: 0.9,
-      depthWrite: false,
-    });
-    for (let s = 0; s < 8; s++) {
-      const seg = new THREE.Mesh(VOXEL_UNIT_BOX, boltMat);
-      seg.scale.set(2.8, 4.4, 2.8);
-      boltGrp.add(seg);
-    }
-    boltGrp.visible = false;
-    group.add(boltGrp);
-    lightningBolts.push(boltGrp);
-  }
-
-  const impactFlash = buildVoxelSphereInstanced(6, 14.0, [0xfff7ed, 0xfbbf24, 0xf97316, 0x9a3412], 0.0, true, 0.25);
-  impactFlash.visible = false;
-  group.add(impactFlash);
-
   return {
     group,
     portalGroup,
     portalUniforms,
     portalRings,
     portalShards,
-    lightningBolts,
-    impactFlash,
   };
 }
 
