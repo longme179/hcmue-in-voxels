@@ -58,8 +58,8 @@ const MERGE_CELL_SIZE_M = 1.85;
 const MERGE_INTERVAL_SEC = 0.35;
 
 export class VoxelDebrisPool {
-  private readonly maxVoxels = 3500;
-  private readonly maxPuffs = 320;
+  private readonly maxVoxels = 6500;
+  private readonly maxPuffs = 360;
 
   private voxMesh: THREE.InstancedMesh;
   private voxels: SingleVoxel[] = [];
@@ -82,6 +82,8 @@ export class VoxelDebrisPool {
   private clampTimer = 0;
   private clampBuckets = new Map<number, number[]>();
   public totalClampedCount = 0;
+  private zeroGravityMode = false;
+  private zeroGTime = 0;
 
   private scene: THREE.Scene;
   private islandRoot: THREE.Group;
@@ -365,6 +367,23 @@ export class VoxelDebrisPool {
     if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
   }
 
+  public setZeroGravityMode(enabled: boolean): void {
+    this.zeroGravityMode = enabled;
+    if (enabled) {
+      for (let i = 0; i < this.activeVoxCount; i++) {
+        const v = this.voxels[i];
+        v.settled = false;
+        v.rvx = (Math.random() - 0.5) * 1.4;
+        v.rvy = (Math.random() - 0.5) * 1.4;
+        v.rvz = (Math.random() - 0.5) * 1.4;
+      }
+    }
+  }
+
+  public isZeroGravityMode(): boolean {
+    return this.zeroGravityMode;
+  }
+
   public applySubtleReverseGravity(
     ceilingY: number,
     strength: number,
@@ -582,75 +601,115 @@ export class VoxelDebrisPool {
     if (dt <= 0) return;
 
     let voxDirty = false;
-    const airDamp = Math.pow(DEBRIS_AIR_DRAG_PER_SEC, dt);
-
-    for (let i = this.activeVoxCount - 1; i >= 0; i--) {
-      const v = this.voxels[i];
-      v.life += dt;
-      if (v.life >= v.maxLife || v.py < -320) {
-        this.swapRemoveVoxel(i);
+    if (this.zeroGravityMode) {
+      this.zeroGTime += dt;
+      const zeroDrag = Math.pow(0.52, dt);
+      const tNow = this.zeroGTime;
+      for (let i = this.activeVoxCount - 1; i >= 0; i--) {
+        const v = this.voxels[i];
         voxDirty = true;
-        continue;
+        v.settled = false;
+        v.vx *= zeroDrag;
+        v.vy *= zeroDrag;
+        v.vz *= zeroDrag;
+
+        const phase = i * 0.73;
+        const driftX = Math.sin(tNow * 0.35 + phase) * 0.85;
+        const driftY = Math.cos(tNow * 0.42 + phase * 1.3) * 0.65;
+        const driftZ = Math.cos(tNow * 0.31 + phase * 0.9) * 0.85;
+
+        const rSq = v.px * v.px + v.pz * v.pz;
+        if (rSq > 330 * 330) {
+          v.vx -= v.px * 0.008 * dt;
+          v.vz -= v.pz * 0.008 * dt;
+        }
+        if (v.py < -115) v.vy += 3.0 * dt;
+        else if (v.py > 235) v.vy -= 3.0 * dt;
+
+        v.px += (v.vx + driftX) * dt;
+        v.py += (v.vy + driftY) * dt;
+        v.pz += (v.vz + driftZ) * dt;
+        v.rx += v.rvx * dt * 0.45;
+        v.ry += v.rvy * dt * 0.45;
+        v.rz += v.rvz * dt * 0.45;
+
+        this.dummy.position.set(v.px, v.py, v.pz);
+        this.dummy.rotation.set(v.rx, v.ry, v.rz);
+        this.dummy.scale.setScalar(v.size);
+        this.dummy.updateMatrix();
+        this.voxMesh.setMatrixAt(i, this.dummy.matrix);
       }
-      if (v.settled) {
-        if (isSolidWorld && !isSolidWorld(v.px, v.py - v.size * 0.55, v.pz)) {
-          v.settled = false;
-        } else if (v.life < v.maxLife * 0.88) {
+    } else {
+      const airDamp = Math.pow(DEBRIS_AIR_DRAG_PER_SEC, dt);
+
+      for (let i = this.activeVoxCount - 1; i >= 0; i--) {
+        const v = this.voxels[i];
+        v.life += dt;
+        if (v.life >= v.maxLife || v.py < -320) {
+          this.swapRemoveVoxel(i);
+          voxDirty = true;
           continue;
         }
-      }
+        if (v.settled) {
+          if (isSolidWorld && !isSolidWorld(v.px, v.py - v.size * 0.55, v.pz)) {
+            v.settled = false;
+          } else if (v.life < v.maxLife * 0.88) {
+            continue;
+          }
+        }
 
-      voxDirty = true;
-      v.vy -= DEBRIS_GRAVITY_MPS2 * dt;
-      v.vx *= airDamp;
-      v.vz *= airDamp;
-      const nextX = v.px + v.vx * dt;
-      const nextY = v.py + v.vy * dt;
-      const nextZ = v.pz + v.vz * dt;
-      v.rx += v.rvx * dt;
-      v.ry += v.rvy * dt;
-      v.rz += v.rvz * dt;
+        voxDirty = true;
+        v.vy -= DEBRIS_GRAVITY_MPS2 * dt;
+        v.vx *= airDamp;
+        v.vz *= airDamp;
+        const nextX = v.px + v.vx * dt;
+        const nextY = v.py + v.vy * dt;
+        const nextZ = v.pz + v.vz * dt;
+        v.rx += v.rvx * dt;
+        v.ry += v.rvy * dt;
+        v.rz += v.rvz * dt;
 
-      if (isSolidWorld && isSolidWorld(nextX, nextY - v.size * 0.35, nextZ)) {
-        if (isSolidWorld(v.px, nextY - v.size * 0.35, v.pz)) {
-          v.vy = Math.abs(v.vy) > 2.2 ? -v.vy * DEBRIS_FLOOR_BOUNCE : 0;
-          v.vx *= DEBRIS_FLOOR_FRICTION;
-          v.vz *= DEBRIS_FLOOR_FRICTION;
-          v.rvx *= 0.4;
-          v.rvy *= 0.4;
-          v.rvz *= 0.4;
-          v.px = nextX;
-          v.pz = nextZ;
-          if (Math.abs(v.vy) < 1.2 && Math.hypot(v.vx, v.vz) < 1.0) {
-            v.vx = v.vy = v.vz = 0;
-            v.rvx = v.rvy = v.rvz = 0;
-            v.settled = true;
+        if (isSolidWorld && isSolidWorld(nextX, nextY - v.size * 0.35, nextZ)) {
+          if (isSolidWorld(v.px, nextY - v.size * 0.35, v.pz)) {
+            v.vy = Math.abs(v.vy) > 2.2 ? -v.vy * DEBRIS_FLOOR_BOUNCE : 0;
+            v.vx *= DEBRIS_FLOOR_FRICTION;
+            v.vz *= DEBRIS_FLOOR_FRICTION;
+            v.rvx *= 0.4;
+            v.rvy *= 0.4;
+            v.rvz *= 0.4;
+            v.px = nextX;
+            v.pz = nextZ;
+            if (Math.abs(v.vy) < 1.2 && Math.hypot(v.vx, v.vz) < 1.0) {
+              v.vx = v.vy = v.vz = 0;
+              v.rvx = v.rvy = v.rvz = 0;
+              v.settled = true;
+            }
+          } else {
+            v.vx *= -DEBRIS_WALL_BOUNCE;
+            v.vz *= -DEBRIS_WALL_BOUNCE;
+            v.py = nextY;
           }
         } else {
-          v.vx *= -DEBRIS_WALL_BOUNCE;
-          v.vz *= -DEBRIS_WALL_BOUNCE;
+          v.px = nextX;
           v.py = nextY;
+          v.pz = nextZ;
         }
-      } else {
-        v.px = nextX;
-        v.py = nextY;
-        v.pz = nextZ;
+
+        const fade = v.life > v.maxLife * 0.88 ? 1 - (v.life - v.maxLife * 0.88) / (v.maxLife * 0.12) : 1;
+        const sc = Math.max(0.01, v.size * fade);
+        this.dummy.position.set(v.px, v.py, v.pz);
+        this.dummy.rotation.set(v.rx, v.ry, v.rz);
+        this.dummy.scale.set(sc, sc, sc);
+        this.dummy.updateMatrix();
+        this.voxMesh.setMatrixAt(i, this.dummy.matrix);
       }
 
-      const fade = v.life > v.maxLife * 0.88 ? 1 - (v.life - v.maxLife * 0.88) / (v.maxLife * 0.12) : 1;
-      const sc = Math.max(0.01, v.size * fade);
-      this.dummy.position.set(v.px, v.py, v.pz);
-      this.dummy.rotation.set(v.rx, v.ry, v.rz);
-      this.dummy.scale.set(sc, sc, sc);
-      this.dummy.updateMatrix();
-      this.voxMesh.setMatrixAt(i, this.dummy.matrix);
-    }
-
-    this.clampTimer += dt;
-    if (this.clampTimer >= MERGE_INTERVAL_SEC && this.activeVoxCount >= MERGE_CLUSTER_SIZE) {
-      this.clampTimer = 0;
-      if (this.mergeSettledVoxelClusters()) {
-        voxDirty = true;
+      this.clampTimer += dt;
+      if (this.clampTimer >= MERGE_INTERVAL_SEC && this.activeVoxCount >= MERGE_CLUSTER_SIZE) {
+        this.clampTimer = 0;
+        if (this.mergeSettledVoxelClusters()) {
+          voxDirty = true;
+        }
       }
     }
 
@@ -702,6 +761,8 @@ export class VoxelDebrisPool {
   public reset(): void {
     this.clampTimer = 0;
     this.totalClampedCount = 0;
+    this.zeroGravityMode = false;
+    this.zeroGTime = 0;
     for (let i = 0; i < this.activeVoxCount; i++) {
       this.voxels[i].active = false;
       this.voxels[i].settled = false;

@@ -51,9 +51,10 @@ interface ActiveIncursion {
   age: number;
   currentY: number;
   portalCloseStartAge: number;
+  shatterStartAge: number;
   clipCleared: boolean;
+  shatterStarted: boolean;
   crashed: boolean;
-  cleanupPassesLeft: number;
   sparkTimer: number;
   tmpPos: THREE.Vector3;
   tmpQuat: THREE.Quaternion;
@@ -73,14 +74,16 @@ const PURPLE_LAUNCH_TIME_SEC = 1.05;
 const INCURSION_PORTAL_Y = 420;
 const INCURSION_EMERGE_START_Y = 506;
 const INCURSION_CLIP_CLEAR_Y = 286;
-const INCURSION_BRAKE_START_Y = 28;
-const INCURSION_FINAL_DECK_Y = 20;
+const INCURSION_SHATTER_START_Y = 46;
+const INCURSION_FINAL_DECK_Y = 8;
 const INCURSION_DESCENT_SPEED_MPS = 12.0;
 const INCURSION_YAW_RAD = THREE.MathUtils.degToRad(10);
 const INCURSION_FINAL_TILT_X = THREE.MathUtils.degToRad(3.2);
 const INCURSION_FINAL_TILT_Z = THREE.MathUtils.degToRad(-2.2);
 const INCURSION_PORTAL_OPEN_SEC = 4.5;
 const INCURSION_PORTAL_CLOSE_DUR_SEC = 4.0;
+const INCURSION_SHATTER_DUR_SEC = 6.5;
+const INCURSION_SHATTER_MAX_RADIUS = 460;
 
 export class ToolManager {
   private scene: THREE.Scene;
@@ -624,9 +627,10 @@ export class ToolManager {
       age: 0,
       currentY: INCURSION_EMERGE_START_Y,
       portalCloseStartAge: -1,
+      shatterStartAge: -1,
       clipCleared: false,
+      shatterStarted: false,
       crashed: false,
-      cleanupPassesLeft: 3,
       sparkTimer: 0,
       tmpPos: startPos.clone(),
       tmpQuat: startQuat.clone(),
@@ -647,6 +651,7 @@ export class ToolManager {
     if (!this.activeIncursion) return;
     this.scene.remove(this.activeIncursion.rig.group);
     this.activeIncursion = null;
+    this.voxelWorld.setZeroGravity(false);
     this.voxelWorld.destroyIncursionMirrorIsland();
     this.callbacks.onIncursionIntensity?.(0);
     this.callbacks.onIncursionStateChange?.('idle');
@@ -663,7 +668,7 @@ export class ToolManager {
     const rig = inc.rig;
 
     const descentProgress = THREE.MathUtils.clamp(
-      (INCURSION_EMERGE_START_Y - inc.currentY) / (INCURSION_EMERGE_START_Y - INCURSION_FINAL_DECK_Y),
+      (INCURSION_EMERGE_START_Y - inc.currentY) / (INCURSION_EMERGE_START_Y - INCURSION_SHATTER_START_Y),
       0,
       1
     );
@@ -692,17 +697,9 @@ export class ToolManager {
     }
 
     if (!inc.crashed) {
-      if (simDt > 0) {
-        let speed = INCURSION_DESCENT_SPEED_MPS;
-        if (inc.currentY < INCURSION_BRAKE_START_Y) {
-          const brakeFrac = THREE.MathUtils.clamp(
-            (inc.currentY - INCURSION_FINAL_DECK_Y) / (INCURSION_BRAKE_START_Y - INCURSION_FINAL_DECK_Y),
-            0,
-            1
-          );
-          speed = INCURSION_DESCENT_SPEED_MPS * Math.max(0.14, brakeFrac);
-        }
-        inc.currentY = Math.max(INCURSION_FINAL_DECK_Y, inc.currentY - speed * simDt);
+      if (simDt > 0 && inc.currentY > INCURSION_FINAL_DECK_Y) {
+        const curSpeed = inc.shatterStarted ? INCURSION_DESCENT_SPEED_MPS * 0.48 : INCURSION_DESCENT_SPEED_MPS;
+        inc.currentY = Math.max(INCURSION_FINAL_DECK_Y, inc.currentY - curSpeed * simDt);
       }
 
       if (!inc.clipCleared && inc.currentY <= INCURSION_CLIP_CLEAR_Y) {
@@ -738,43 +735,45 @@ export class ToolManager {
         }
       }
 
-      const tiltFrac = THREE.MathUtils.clamp((168 - inc.currentY) / (168 - INCURSION_FINAL_DECK_Y), 0, 1);
-      const sTilt = tiltFrac * tiltFrac * (3 - 2 * tiltFrac);
-      inc.tmpPos.set(0, inc.currentY, 0);
-      inc.tmpEuler.set(INCURSION_FINAL_TILT_X * sTilt, INCURSION_YAW_RAD, INCURSION_FINAL_TILT_Z * sTilt, 'YXZ');
-      inc.tmpQuat.setFromEuler(inc.tmpEuler);
-      this.voxelWorld.mirrorIslandRoot.visible = true;
-      this.voxelWorld.setMirrorIslandPose(inc.tmpPos, inc.tmpQuat, !inc.clipCleared);
-
-      if (simDt > 0) {
-        if (inc.currentY < 355 && inc.currentY > 42) {
-          const riseIn = THREE.MathUtils.clamp((355 - inc.currentY) / 115, 0, 1);
-          const fadeOut = THREE.MathUtils.clamp((inc.currentY - 42) / 55, 0, 1);
-          const antiGravStrength = riseIn * fadeOut;
-          this.voxelWorld.applySubtleReverseGravity(inc.currentY, antiGravStrength, simDt);
-        }
-
-        if (inc.currentY < 178) {
-          this.voxelWorld.stepIncursionIslandCollision(false);
-        }
+      if (this.voxelWorld.isMirrorIslandActive()) {
+        const tiltFrac = THREE.MathUtils.clamp((168 - inc.currentY) / (168 - INCURSION_FINAL_DECK_Y), 0, 1);
+        const sTilt = tiltFrac * tiltFrac * (3 - 2 * tiltFrac);
+        inc.tmpPos.set(0, inc.currentY, 0);
+        inc.tmpEuler.set(INCURSION_FINAL_TILT_X * sTilt, INCURSION_YAW_RAD, INCURSION_FINAL_TILT_Z * sTilt, 'YXZ');
+        inc.tmpQuat.setFromEuler(inc.tmpEuler);
+        this.voxelWorld.mirrorIslandRoot.visible = true;
+        this.voxelWorld.setMirrorIslandPose(inc.tmpPos, inc.tmpQuat, !inc.clipCleared, false);
       }
 
-      if (inc.currentY <= INCURSION_FINAL_DECK_Y + 0.01) {
-        inc.crashed = true;
-        inc.currentY = INCURSION_FINAL_DECK_Y;
-        inc.tmpPos.set(0, INCURSION_FINAL_DECK_Y, 0);
-        inc.tmpEuler.set(INCURSION_FINAL_TILT_X, INCURSION_YAW_RAD, INCURSION_FINAL_TILT_Z, 'YXZ');
-        inc.tmpQuat.setFromEuler(inc.tmpEuler);
-        this.voxelWorld.setMirrorIslandPose(inc.tmpPos, inc.tmpQuat, false, true);
-        this.voxelWorld.stepIncursionIslandCollision(true);
-        this.callbacks.onIncursionStateChange?.('crashed');
+      if (simDt > 0) {
+        if (!inc.shatterStarted) {
+          if (inc.currentY < 355) {
+            const riseIn = THREE.MathUtils.clamp((355 - inc.currentY) / 115, 0, 1);
+            this.voxelWorld.applySubtleReverseGravity(inc.currentY, riseIn, simDt);
+          }
+
+          if (inc.currentY < 178) {
+            this.voxelWorld.stepIncursionIslandCollision(false);
+          }
+
+          if (inc.currentY <= INCURSION_SHATTER_START_Y) {
+            inc.shatterStarted = true;
+            inc.shatterStartAge = inc.age;
+            this.voxelWorld.beginIncursionTotalShatter();
+            this.callbacks.onIncursionStateChange?.('crashed');
+          }
+        } else {
+          const shatterElapsed = inc.age - inc.shatterStartAge;
+          const waveFrac = Math.min(1.15, shatterElapsed / INCURSION_SHATTER_DUR_SEC);
+          const waveR = waveFrac * INCURSION_SHATTER_MAX_RADIUS;
+          const done = this.voxelWorld.stepIncursionTotalShatter(waveR);
+          if (done) {
+            inc.crashed = true;
+          }
+        }
       }
     } else {
       rig.portalGroup.visible = false;
-      if (simDt > 0 && inc.cleanupPassesLeft > 0) {
-        inc.cleanupPassesLeft--;
-        this.voxelWorld.stepIncursionIslandCollision(true);
-      }
     }
   }
 

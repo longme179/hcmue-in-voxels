@@ -268,6 +268,9 @@ export class VoxelWorld {
   private mirrorSettled = false;
   private mirrorClipActive = false;
   private mirrorPoseDirty = false;
+  private zeroGravityActive = false;
+  private shatterQueue: { obj: StaticVoxelObject; radius: number; stage: number }[] = [];
+  private shatterQueueBuilt = false;
   private mirrorClipY = 420;
   private mirrorPos = new THREE.Vector3(0, 520, 0);
   private mirrorQuat = new THREE.Quaternion();
@@ -500,6 +503,326 @@ export class VoxelWorld {
 
   public isMirrorIslandActive(): boolean {
     return this.mirrorActive;
+  }
+
+  public isZeroGravityActive(): boolean {
+    return this.zeroGravityActive;
+  }
+
+  public setZeroGravity(enabled: boolean): void {
+    this.zeroGravityActive = enabled;
+    this.world.gravity = enabled ? { x: 0, y: 0, z: 0 } : { x: 0, y: -23.5, z: 0 };
+    this.debris.setZeroGravityMode(enabled);
+    if (enabled) {
+      for (const dyn of this.dynamicBodies.values()) {
+        if (dyn.removed) continue;
+        dyn.body.setLinearDamping(0.45);
+        dyn.body.setAngularDamping(0.14);
+        dyn.body.wakeUp();
+      }
+    }
+  }
+
+  private eraseStaticObjectCompletely(obj: StaticVoxelObject): void {
+    obj.data.fill(0);
+    obj.solidMinY = 1;
+    obj.solidMaxY = 0;
+    obj.modified = true;
+    obj.needsConnectivity = false;
+    obj.dirtyChunks.clear();
+    this.pendingRemeshObjs.delete(obj);
+    this.pendingConnectivityObjs.delete(obj);
+
+    if (obj.intactMesh) {
+      obj.group.remove(obj.intactMesh);
+      obj.intactMesh.geometry.dispose();
+      obj.intactMesh = null;
+    }
+    for (let i = 0; i < obj.chunkMeshes.length; i++) {
+      const m = obj.chunkMeshes[i];
+      if (m) {
+        obj.group.remove(m);
+        m.geometry.dispose();
+        obj.chunkMeshes[i] = null;
+      }
+      if (obj.chunkColliderBuilt[i] !== 0) {
+        this.removeSubChunkColliders(obj, i);
+      }
+    }
+  }
+
+  private extractShatterChunkFromObject(
+    obj: StaticVoxelObject,
+    rxVox: number,
+    ryVox: number,
+    rzVox: number
+  ): boolean {
+    if (obj.solidMinY > obj.solidMaxY) return false;
+    const strideY = obj.sz;
+    const strideX = obj.sy * obj.sz;
+
+    let seedX = -1, seedY = -1, seedZ = -1;
+    const ySpan = Math.max(1, obj.solidMaxY - obj.solidMinY + 1);
+    for (let attempt = 0; attempt < 28; attempt++) {
+      const tx = Math.floor(Math.random() * obj.sx);
+      const ty = obj.solidMinY + Math.floor(Math.random() * ySpan);
+      const tz = Math.floor(Math.random() * obj.sz);
+      if (obj.data[tx * strideX + ty * strideY + tz] !== 0) {
+        seedX = tx;
+        seedY = ty;
+        seedZ = tz;
+        break;
+      }
+    }
+    if (seedX < 0) return false;
+
+    const x0 = Math.max(0, seedX - rxVox);
+    const x1 = Math.min(obj.sx - 1, seedX + rxVox);
+    const y0 = Math.max(0, seedY - ryVox);
+    const y1 = Math.min(obj.sy - 1, seedY + ryVox);
+    const z0 = Math.max(0, seedZ - rzVox);
+    const z1 = Math.min(obj.sz - 1, seedZ + rzVox);
+
+    const dxLen = x1 - x0 + 1;
+    const dyLen = y1 - y0 + 1;
+    const dzLen = z1 - z0 + 1;
+    const subData = new Uint8Array(dxLen * dyLen * dzLen);
+    const subStrideY = dzLen;
+    const subStrideX = dyLen * dzLen;
+    const invRx = 1 / Math.max(1, rxVox);
+    const invRy = 1 / Math.max(1, ryVox);
+    const invRz = 1 / Math.max(1, rzVox);
+
+    let solidCount = 0;
+    let bMinX = dxLen, bMinY = dyLen, bMinZ = dzLen;
+    let bMaxX = -1, bMaxY = -1, bMaxZ = -1;
+
+    for (let x = x0; x <= x1; x++) {
+      const nx = (x - seedX) * invRx;
+      const xOff = x * strideX;
+      for (let y = y0; y <= y1; y++) {
+        const ny = (y - seedY) * invRy;
+        const xyOff = xOff + y * strideY;
+        for (let z = z0; z <= z1; z++) {
+          const idx = xyOff + z;
+          const pid = obj.data[idx];
+          if (pid === 0) continue;
+          const nz = (z - seedZ) * invRz;
+          const d = Math.hypot(nx, ny, nz);
+          if (d > 0.72 + 0.42 * hash3(x, y, z)) continue;
+
+          const lx = x - x0;
+          const ly = y - y0;
+          const lz = z - z0;
+          subData[lx * subStrideX + ly * subStrideY + lz] = pid;
+          obj.data[idx] = 0;
+          solidCount++;
+          if (lx < bMinX) bMinX = lx;
+          if (lx > bMaxX) bMaxX = lx;
+          if (ly < bMinY) bMinY = ly;
+          if (ly > bMaxY) bMaxY = ly;
+          if (lz < bMinZ) bMinZ = lz;
+          if (lz > bMaxZ) bMaxZ = lz;
+        }
+      }
+    }
+
+    if (solidCount < 14 || bMaxX < bMinX) return false;
+
+    const ix = bMaxX - bMinX + 1;
+    const iy = bMaxY - bMinY + 1;
+    const iz = bMaxZ - bMinZ + 1;
+    const tightData = new Uint8Array(ix * iy * iz);
+    const tStrideY = iz;
+    const tStrideX = iy * iz;
+    for (let x = bMinX; x <= bMaxX; x++) {
+      for (let y = bMinY; y <= bMaxY; y++) {
+        const srcRow = x * subStrideX + y * subStrideY;
+        const dstRow = (x - bMinX) * tStrideX + (y - bMinY) * tStrideY;
+        for (let z = bMinZ; z <= bMaxZ; z++) {
+          tightData[dstRow + (z - bMinZ)] = subData[srcRow + z];
+        }
+      }
+    }
+
+    const vs = obj.voxelSize;
+    const localOrigin = new THREE.Vector3(
+      obj.origin.x + (x0 + bMinX) * vs,
+      obj.origin.y + (y0 + bMinY) * vs,
+      obj.origin.z + (z0 + bMinZ) * vs
+    );
+    const worldOrigin = obj.isMirror
+      ? this.mirrorLocalToWorld(localOrigin.x, localOrigin.y, localOrigin.z, new THREE.Vector3())
+      : localOrigin;
+    const spawnQuat = obj.isMirror ? this.mirrorQuat.clone() : new THREE.Quaternion();
+
+    const radial = new THREE.Vector3(worldOrigin.x, 0, worldOrigin.z);
+    const rLen = radial.length();
+    if (rLen > 1) radial.divideScalar(rLen);
+    else radial.set(Math.random() - 0.5, 0, Math.random() - 0.5).normalize();
+
+    const outSpd = 6.5 + Math.random() * 14.0;
+    const vertSpd = (obj.isMirror ? 3.5 : -2.5) + (Math.random() - 0.45) * 14.0;
+    const initVel = new THREE.Vector3(
+      radial.x * outSpd + (Math.random() - 0.5) * 6.0,
+      vertSpd,
+      radial.z * outSpd + (Math.random() - 0.5) * 6.0
+    );
+
+    const island: DetachedVoxelIsland = {
+      dims: [ix, iy, iz],
+      localOrigin: [x0 + bMinX, y0 + bMinY, z0 + bMinZ],
+      data: tightData,
+      solidCount,
+    };
+
+    this.spawnDynamicVoxelIsland(island, worldOrigin, spawnQuat, vs, initVel, undefined, {
+      singleCollider: true,
+      zeroG: true,
+    });
+    return true;
+  }
+
+  private scatterVoxelsFromObjectIntoZeroG(obj: StaticVoxelObject, count: number): void {
+    if (obj.solidMinY > obj.solidMaxY) return;
+    const strideY = obj.sz;
+    const strideX = obj.sy * obj.sz;
+    const vs = obj.voxelSize;
+    const ySpan = Math.max(1, obj.solidMaxY - obj.solidMinY + 1);
+    let spawned = 0;
+
+    for (let tries = 0; tries < count * 5 && spawned < count; tries++) {
+      const rx = Math.floor(Math.random() * obj.sx);
+      const ry = obj.solidMinY + Math.floor(Math.random() * ySpan);
+      const rz = Math.floor(Math.random() * obj.sz);
+      const pid = obj.data[rx * strideX + ry * strideY + rz];
+      if (pid === 0) continue;
+
+      const pal = this.manifest.palette[pid] ?? [165, 160, 152, 0];
+      const lx = obj.origin.x + (rx + 0.5) * vs;
+      const ly = obj.origin.y + (ry + 0.5) * vs;
+      const lz = obj.origin.z + (rz + 0.5) * vs;
+      let wx = lx, wy = ly, wz = lz;
+      if (obj.isMirror) {
+        this.mirrorLocalToWorld(lx, ly, lz, this.tmpWorld);
+        wx = this.tmpWorld.x;
+        wy = this.tmpWorld.y;
+        wz = this.tmpWorld.z;
+      }
+      const rLen = Math.hypot(wx, wz);
+      const nx = rLen > 1 ? wx / rLen : Math.cos(tries);
+      const nz = rLen > 1 ? wz / rLen : Math.sin(tries);
+      const spd = 8.0 + Math.random() * 18.0;
+      this.debris.spawnVoxel(
+        wx, wy, wz,
+        nx * spd + (Math.random() - 0.5) * 9.0,
+        (obj.isMirror ? 4.0 : -3.0) + (Math.random() - 0.45) * 16.0,
+        nz * spd + (Math.random() - 0.5) * 9.0,
+        Math.min(1.45, vs * (obj.spec.isTerrain ? 0.72 : 1.15)),
+        pal[0], pal[1], pal[2]
+      );
+      spawned++;
+    }
+  }
+
+  public beginIncursionTotalShatter(): void {
+    if (this.shatterQueueBuilt) return;
+    this.shatterQueueBuilt = true;
+    this.setZeroGravity(true);
+
+    for (const slot of this.activeColliderSlots) {
+      this.removeSubChunkColliders(slot.obj, slot.cIdx);
+    }
+    this.activeColliderSlots = [];
+    this.pendingRemeshObjs.clear();
+    this.pendingConnectivityObjs.clear();
+
+    const queue: { obj: StaticVoxelObject; radius: number; stage: number }[] = [];
+    const pushObj = (obj: StaticVoxelObject) => {
+      if (obj.solidMinY > obj.solidMaxY) return;
+      const cx = (obj.worldBBoxMin.x + obj.worldBBoxMax.x) * 0.5;
+      const cy = (obj.worldBBoxMin.y + obj.worldBBoxMax.y) * 0.5;
+      const cz = (obj.worldBBoxMin.z + obj.worldBBoxMax.z) * 0.5;
+      if (obj.isMirror) {
+        this.mirrorLocalToWorld(cx, cy, cz, this.tmpWorld);
+      } else {
+        this.tmpWorld.set(cx, cy, cz);
+      }
+      const ang = Math.atan2(this.tmpWorld.z, this.tmpWorld.x);
+      const faultJitter = Math.sin(ang * 5.0) * 26.0 + Math.cos(ang * 3.0) * 16.0;
+      const radius = Math.max(0, Math.hypot(this.tmpWorld.x, this.tmpWorld.z) + faultJitter);
+      queue.push({ obj, radius, stage: 0 });
+    };
+
+    for (const s of this.staticObjects) pushObj(s);
+    for (const m of this.mirrorObjects) pushObj(m);
+    queue.sort((a, b) => a.radius - b.radius);
+    this.shatterQueue = queue;
+  }
+
+  public stepIncursionTotalShatter(waveRadius: number): boolean {
+    if (!this.shatterQueueBuilt) return false;
+    if (this.shatterQueue.length === 0) {
+      if (this.mirrorActive) {
+        this.destroyIncursionMirrorIsland();
+      }
+      return true;
+    }
+
+    const tStart = performance.now();
+    const budgetMs = 6.0;
+    let processed = 0;
+
+    while (this.shatterQueue.length > 0 && processed < 8 && performance.now() - tStart < budgetMs) {
+      const head = this.shatterQueue[0];
+      if (head.radius > waveRadius) break;
+      this.shatterQueue.shift();
+
+      const obj = head.obj;
+      const isTerr = obj.spec.isTerrain;
+      const wantChunk = this.dynamicBodies.size < 250 || Math.random() < 0.28;
+      if (wantChunk) {
+        const chunksToPop = obj.sx * obj.sy * obj.sz > 220000 ? 2 : 1;
+        for (let k = 0; k < chunksToPop; k++) {
+          const rx = isTerr ? 3 + Math.floor(Math.random() * 4) : 4 + Math.floor(Math.random() * 5);
+          const ry = isTerr ? 3 + Math.floor(Math.random() * 3) : 4 + Math.floor(Math.random() * 4);
+          const rz = isTerr ? 3 + Math.floor(Math.random() * 4) : 4 + Math.floor(Math.random() * 5);
+          this.extractShatterChunkFromObject(obj, rx, ry, rz);
+        }
+      }
+
+      this.scatterVoxelsFromObjectIntoZeroG(obj, isTerr ? 24 : 16);
+
+      if (Math.random() < 0.35) {
+        const cx = (obj.worldBBoxMin.x + obj.worldBBoxMax.x) * 0.5;
+        const cy = (obj.worldBBoxMin.y + obj.worldBBoxMax.y) * 0.5;
+        const cz = (obj.worldBBoxMin.z + obj.worldBBoxMax.z) * 0.5;
+        const pt = obj.isMirror
+          ? this.mirrorLocalToWorld(cx, cy, cz, new THREE.Vector3())
+          : new THREE.Vector3(cx, cy, cz);
+        this.debris.burstSmokeFire(pt, 3, isTerr ? 16 : 9, 0.12);
+      }
+
+      this.eraseStaticObjectCompletely(obj);
+      processed++;
+    }
+
+    if (this.shatterQueue.length === 0) {
+      this.destroyIncursionMirrorIsland();
+      return true;
+    }
+    return false;
+  }
+
+  public getRemainingIntactStaticCount(): number {
+    let count = 0;
+    for (const s of this.staticObjects) {
+      if (s.intactMesh || s.chunkMeshes.some((m) => m !== null)) count++;
+    }
+    for (const m of this.mirrorObjects) {
+      if (m.intactMesh || m.chunkMeshes.some((c) => c !== null)) count++;
+    }
+    return count;
   }
 
   public spawnIncursionMirrorIsland(portalY: number, startPos: THREE.Vector3, quat: THREE.Quaternion): void {
@@ -1425,7 +1748,11 @@ export class VoxelWorld {
   }
 
   private enforceDynamicBudget(): void {
-    const cap = this.mirrorActive && !this.mirrorSettled ? 48 : this.maxDynamicBodies;
+    const cap = this.zeroGravityActive
+      ? 260
+      : this.mirrorActive && !this.mirrorSettled
+      ? 48
+      : this.maxDynamicBodies;
     while (this.dynOrder.length >= cap) {
       const oldest = this.dynOrder.shift();
       if (oldest === undefined) break;
@@ -1450,7 +1777,8 @@ export class VoxelWorld {
     worldQuat: THREE.Quaternion,
     voxelSize: number,
     initialVel?: THREE.Vector3,
-    impulse?: THREE.Vector3
+    impulse?: THREE.Vector3,
+    opts?: { singleCollider?: boolean; zeroG?: boolean }
   ): DynamicVoxelBody | null {
     this.enforceDynamicBudget();
     const [sx, sy, sz] = island.dims;
@@ -1474,7 +1802,7 @@ export class VoxelWorld {
     const worldCenter = worldOrigin.clone().add(localCenter);
 
     const mesh = new THREE.Mesh(geo, this.sharedVoxelMat);
-    mesh.castShadow = true;
+    mesh.castShadow = !opts?.zeroG;
     mesh.receiveShadow = true;
     mesh.position.copy(worldCenter);
     mesh.quaternion.copy(worldQuat);
@@ -1487,71 +1815,80 @@ export class VoxelWorld {
     const desc = RAPIER.RigidBodyDesc.dynamic()
       .setTranslation(worldCenter.x, worldCenter.y, worldCenter.z)
       .setRotation({ x: worldQuat.x, y: worldQuat.y, z: worldQuat.z, w: worldQuat.w })
-      .setLinearDamping(0.14)
-      .setAngularDamping(0.28);
+      .setLinearDamping(opts?.zeroG ? 0.45 : 0.14)
+      .setAngularDamping(opts?.zeroG ? 0.14 : 0.28);
     if (initialVel) {
       desc.setLinvel(initialVel.x, initialVel.y, initialVel.z);
     }
+    if (opts?.zeroG) {
+      desc.setAngvel({
+        x: (Math.random() - 0.5) * 0.48,
+        y: (Math.random() - 0.5) * 0.48,
+        z: (Math.random() - 0.5) * 0.48,
+      });
+    }
     const body = this.world.createRigidBody(desc);
 
-    const strideY = sz;
-    const strideX = sy * sz;
     let colliderCount = 0;
-    const splitsX = sx >= 6 ? 2 : 1;
-    const splitsY = sy >= 6 ? 2 : 1;
-    const splitsZ = sz >= 6 ? 2 : 1;
-    const stepX = Math.ceil(sx / splitsX);
-    const stepY = Math.ceil(sy / splitsY);
-    const stepZ = Math.ceil(sz / splitsZ);
+    if (!opts?.singleCollider) {
+      const strideY = sz;
+      const strideX = sy * sz;
+      const splitsX = sx >= 6 ? 2 : 1;
+      const splitsY = sy >= 6 ? 2 : 1;
+      const splitsZ = sz >= 6 ? 2 : 1;
+      const stepX = Math.ceil(sx / splitsX);
+      const stepY = Math.ceil(sy / splitsY);
+      const stepZ = Math.ceil(sz / splitsZ);
 
-    for (let ox = 0; ox < splitsX; ox++) {
-      for (let oy = 0; oy < splitsY; oy++) {
-        for (let oz = 0; oz < splitsZ; oz++) {
-          let bMinX = sx, bMinY = sy, bMinZ = sz;
-          let bMaxX = -1, bMaxY = -1, bMaxZ = -1;
-          const xEnd = Math.min(sx, (ox + 1) * stepX);
-          const yEnd = Math.min(sy, (oy + 1) * stepY);
-          const zEnd = Math.min(sz, (oz + 1) * stepZ);
-          for (let x = ox * stepX; x < xEnd; x++) {
-            for (let y = oy * stepY; y < yEnd; y++) {
-              const row = x * strideX + y * strideY;
-              for (let z = oz * stepZ; z < zEnd; z++) {
-                if (island.data[row + z] !== 0) {
-                  if (x < bMinX) bMinX = x;
-                  if (x > bMaxX) bMaxX = x;
-                  if (y < bMinY) bMinY = y;
-                  if (y > bMaxY) bMaxY = y;
-                  if (z < bMinZ) bMinZ = z;
-                  if (z > bMaxZ) bMaxZ = z;
+      for (let ox = 0; ox < splitsX; ox++) {
+        for (let oy = 0; oy < splitsY; oy++) {
+          for (let oz = 0; oz < splitsZ; oz++) {
+            let bMinX = sx, bMinY = sy, bMinZ = sz;
+            let bMaxX = -1, bMaxY = -1, bMaxZ = -1;
+            const xEnd = Math.min(sx, (ox + 1) * stepX);
+            const yEnd = Math.min(sy, (oy + 1) * stepY);
+            const zEnd = Math.min(sz, (oz + 1) * stepZ);
+            for (let x = ox * stepX; x < xEnd; x++) {
+              for (let y = oy * stepY; y < yEnd; y++) {
+                const row = x * strideX + y * strideY;
+                for (let z = oz * stepZ; z < zEnd; z++) {
+                  if (island.data[row + z] !== 0) {
+                    if (x < bMinX) bMinX = x;
+                    if (x > bMaxX) bMaxX = x;
+                    if (y < bMinY) bMinY = y;
+                    if (y > bMaxY) bMaxY = y;
+                    if (z < bMinZ) bMinZ = z;
+                    if (z > bMaxZ) bMaxZ = z;
+                  }
                 }
               }
             }
+            if (bMaxX < bMinX) continue;
+            const chx = Math.max(0.2, (bMaxX - bMinX + 1) * voxelSize * 0.48);
+            const chy = Math.max(0.2, (bMaxY - bMinY + 1) * voxelSize * 0.48);
+            const chz = Math.max(0.2, (bMaxZ - bMinZ + 1) * voxelSize * 0.48);
+            const ccx = (bMinX + bMaxX + 1) * 0.5 * voxelSize - halfX;
+            const ccy = (bMinY + bMaxY + 1) * 0.5 * voxelSize - halfY;
+            const ccz = (bMinZ + bMaxZ + 1) * 0.5 * voxelSize - halfZ;
+            this.world.createCollider(
+              RAPIER.ColliderDesc.cuboid(chx, chy, chz)
+                .setTranslation(ccx, ccy, ccz)
+                .setFriction(0.84)
+                .setRestitution(0.06)
+                .setDensity(Math.max(0.35, mass / Math.max(0.5, 8 * halfX * halfY * halfZ))),
+              body
+            );
+            colliderCount++;
           }
-          if (bMaxX < bMinX) continue;
-          const chx = Math.max(0.2, (bMaxX - bMinX + 1) * voxelSize * 0.48);
-          const chy = Math.max(0.2, (bMaxY - bMinY + 1) * voxelSize * 0.48);
-          const chz = Math.max(0.2, (bMaxZ - bMinZ + 1) * voxelSize * 0.48);
-          const ccx = (bMinX + bMaxX + 1) * 0.5 * voxelSize - halfX;
-          const ccy = (bMinY + bMaxY + 1) * 0.5 * voxelSize - halfY;
-          const ccz = (bMinZ + bMaxZ + 1) * 0.5 * voxelSize - halfZ;
-          this.world.createCollider(
-            RAPIER.ColliderDesc.cuboid(chx, chy, chz)
-              .setTranslation(ccx, ccy, ccz)
-              .setFriction(0.84)
-              .setRestitution(0.06)
-              .setDensity(Math.max(0.35, mass / Math.max(0.5, 8 * halfX * halfY * halfZ))),
-            body
-          );
-          colliderCount++;
         }
       }
     }
 
     if (colliderCount === 0) {
       this.world.createCollider(
-        RAPIER.ColliderDesc.cuboid(Math.max(0.25, halfX), Math.max(0.25, halfY), Math.max(0.25, halfZ))
-          .setFriction(0.88)
-          .setRestitution(0.04),
+        RAPIER.ColliderDesc.cuboid(Math.max(0.25, halfX * 0.92), Math.max(0.25, halfY * 0.92), Math.max(0.25, halfZ * 0.92))
+          .setFriction(0.75)
+          .setRestitution(opts?.zeroG ? 0.25 : 0.04),
         body
       );
     }
@@ -1841,7 +2178,10 @@ export class VoxelWorld {
       if (pushDir.lengthSq() < 0.05) pushDir.set(Math.random() - 0.5, 0.5, Math.random() - 0.5);
       pushDir.normalize();
       const imp = pushDir.multiplyScalar(Math.min(260, p.solidCount * 0.18) * Math.min(12, blastSpeed * 0.22));
-      this.spawnDynamicVoxelIsland(p, pieceOrigin, curQuat, vs, curVel.clone().multiplyScalar(0.55), imp);
+      this.spawnDynamicVoxelIsland(p, pieceOrigin, curQuat, vs, curVel.clone().multiplyScalar(0.55), imp, {
+        singleCollider: this.zeroGravityActive,
+        zeroG: this.zeroGravityActive,
+      });
     }
   }
 
@@ -2029,7 +2369,17 @@ export class VoxelWorld {
     if (this.testPointSolidInGrid(this.spatialCells, worldPt.x, worldPt.y, worldPt.z, probeRadius)) return true;
     if (this.mirrorActive && (!this.mirrorClipActive || worldPt.y - probeRadius <= this.mirrorClipY)) {
       this.worldToMirrorLocal(worldPt.x, worldPt.y, worldPt.z, this.tmpLocal);
-      return this.testPointSolidInGrid(this.mirrorSpatialCells, this.tmpLocal.x, this.tmpLocal.y, this.tmpLocal.z, probeRadius);
+      if (this.testPointSolidInGrid(this.mirrorSpatialCells, this.tmpLocal.x, this.tmpLocal.y, this.tmpLocal.z, probeRadius)) {
+        return true;
+      }
+    }
+    if (this.zeroGravityActive) {
+      for (const dyn of this.dynamicBodies.values()) {
+        if (dyn.removed) continue;
+        const p = dyn.mesh.position;
+        const r = Math.max(dyn.halfExtents.x, dyn.halfExtents.y, dyn.halfExtents.z) + probeRadius;
+        if (p.distanceToSquared(worldPt) <= r * r) return true;
+      }
     }
     return false;
   }
@@ -2270,6 +2620,7 @@ export class VoxelWorld {
     }
 
     if (this.dynamicBodies.size > 0) {
+      this.dynamicBodiesRoot.updateMatrixWorld(true);
       this.tmpRaycaster.set(rayOrigin, rayDir);
       this.tmpRaycaster.far = bestT;
       const dynHits = this.tmpRaycaster.intersectObjects(this.dynamicBodiesRoot.children, false);
@@ -2572,19 +2923,21 @@ export class VoxelWorld {
       sceneMutated = true;
       const preSnap = this.breachVoxelsBeforePhysicsStep(subDt);
 
-      for (const dyn of this.dynamicBodies.values()) {
-        if (dyn.removed || dyn.body.isSleeping()) continue;
-        const t = dyn.body.translation();
-        const padX = dyn.halfExtents.x + 4.0;
-        const padY = dyn.halfExtents.y + 4.5;
-        const padZ = dyn.halfExtents.z + 4.0;
-        this.ensureCollidersInAABB(t.x - padX, t.y - padY, t.z - padZ, t.x + padX, t.y + padY, t.z + padZ);
-      }
-      for (const pr of this.projectiles) {
-        if (pr.isMeteor || pr.isBreacher) continue;
-        const t = pr.body.translation();
-        const pad = pr.radius + 4.0;
-        this.ensureCollidersInAABB(t.x - pad, t.y - pad, t.z - pad, t.x + pad, t.y + pad, t.z + pad);
+      if (!this.zeroGravityActive) {
+        for (const dyn of this.dynamicBodies.values()) {
+          if (dyn.removed || dyn.body.isSleeping()) continue;
+          const t = dyn.body.translation();
+          const padX = dyn.halfExtents.x + 4.0;
+          const padY = dyn.halfExtents.y + 4.5;
+          const padZ = dyn.halfExtents.z + 4.0;
+          this.ensureCollidersInAABB(t.x - padX, t.y - padY, t.z - padZ, t.x + padX, t.y + padY, t.z + padZ);
+        }
+        for (const pr of this.projectiles) {
+          if (pr.isMeteor || pr.isBreacher) continue;
+          const t = pr.body.translation();
+          const pad = pr.radius + 4.0;
+          this.ensureCollidersInAABB(t.x - pad, t.y - pad, t.z - pad, t.x + pad, t.y + pad, t.z + pad);
+        }
       }
 
       this.world.timestep = subDt;
@@ -2599,6 +2952,34 @@ export class VoxelWorld {
         const r = dyn.body.rotation();
         dyn.mesh.position.set(t.x, t.y, t.z);
         dyn.mesh.quaternion.set(r.x, r.y, r.z, r.w);
+
+        if (this.zeroGravityActive) {
+          const rHorizSq = t.x * t.x + t.z * t.z;
+          const mass = dyn.body.mass();
+          let fx = 0, fy = Math.sin(this.simTime * 0.45 + dyn.id * 1.13) * 0.65, fz = 0;
+          if (rHorizSq > 265 * 265) {
+            fx = -t.x * 0.015;
+            fz = -t.z * 0.015;
+          }
+          if (t.y < -85) fy += 2.6;
+          else if (t.y > 205) fy -= 2.6;
+          dyn.body.applyImpulse({ x: fx * mass * subDt, y: fy * mass * subDt, z: fz * mass * subDt }, true);
+          const av = dyn.body.angvel();
+          if (Math.hypot(av.x, av.y, av.z) < 0.06) {
+            dyn.body.setAngvel(
+              {
+                x: Math.sin(dyn.id * 2.1) * 0.14,
+                y: Math.cos(dyn.id * 1.7) * 0.16,
+                z: Math.sin(dyn.id * 3.3) * 0.12,
+              },
+              true
+            );
+          }
+          if (t.y < -520) {
+            this.removeDynamicBody(dyn);
+          }
+          continue;
+        }
 
         const v = dyn.body.linvel();
         const spd = Math.hypot(v.x, v.y, v.z);
@@ -2636,6 +3017,9 @@ export class VoxelWorld {
   }
 
   public reset(): void {
+    this.shatterQueue = [];
+    this.shatterQueueBuilt = false;
+    this.setZeroGravity(false);
     this.destroyIncursionMirrorIsland();
     this.debris.reset();
     for (const pr of this.projectiles) {
@@ -2658,7 +3042,7 @@ export class VoxelWorld {
     this.activeColliderSlots = [];
 
     for (const obj of this.staticObjects) {
-      if (!obj.modified && !obj.splitIntoChunks) continue;
+      if (!obj.modified && !obj.splitIntoChunks && obj.intactMesh) continue;
       obj.data.set(obj.originalData);
       obj.modified = false;
       obj.needsConnectivity = false;
