@@ -85,6 +85,7 @@ export class ToolManager {
   private showerCooldown = 0;
 
   private reticle: THREE.Mesh;
+  private reticleDirty = false;
   private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
   constructor(
@@ -155,7 +156,7 @@ export class ToolManager {
           this.tornadoes[this.tornadoes.length - 1].pos.z = hit.point.z;
         }
       } else {
-        this.updateReticle();
+        this.reticleDirty = true;
       }
     });
 
@@ -208,15 +209,12 @@ export class ToolManager {
   private raycastSurface(): {
     point: THREE.Vector3;
     normal: THREE.Vector3;
-    object: THREE.Object3D;
     distance: number;
   } | null {
     this.raycaster.setFromCamera(this.pointerNDC, this.cameraRig.camera);
-    const hits = this.raycaster.intersectObjects(this.voxelWorld.raycastTargets, true);
-    if (hits.length > 0) {
-      const h = hits[0];
-      const n = h.face ? h.face.normal.clone().transformDirection(h.object.matrixWorld) : new THREE.Vector3(0, 1, 0);
-      return { point: h.point, normal: n, object: h.object, distance: h.distance };
+    const hit = this.voxelWorld.raycastVoxels(this.raycaster.ray.origin, this.raycaster.ray.direction, 1400);
+    if (hit) {
+      return { point: hit.point, normal: hit.normal, distance: hit.distance };
     }
     const pt = new THREE.Vector3();
     if (this.raycaster.ray.intersectPlane(this.groundPlane, pt)) {
@@ -224,7 +222,6 @@ export class ToolManager {
         return {
           point: pt,
           normal: new THREE.Vector3(0, 1, 0),
-          object: this.voxelWorld.islandRoot,
           distance: this.cameraRig.camera.position.distanceTo(pt),
         };
       }
@@ -558,7 +555,7 @@ export class ToolManager {
 
       hp.carveTimer -= simDt;
       if (hp.carveTimer <= 0) {
-        hp.carveTimer = 0.04;
+        hp.carveTimer = 0.06;
         this.voxelWorld.erodeHollowPurple(hp.pos, hp.eraseRadius, hp.dir);
         this.voxelWorld.debris.burstPurpleEnergy(hp.pos, 6, hp.eraseRadius * 0.75, 'purple');
       }
@@ -572,6 +569,10 @@ export class ToolManager {
   }
 
   public update(simDt: number, realDt: number): void {
+    if (this.reticleDirty) {
+      this.reticleDirty = false;
+      this.updateReticle();
+    }
     if (this.showerRemaining > 0 && simDt > 0) {
       this.showerCooldown -= simDt;
       if (this.showerCooldown <= 0) {

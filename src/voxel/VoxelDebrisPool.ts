@@ -18,6 +18,9 @@ interface SingleVoxel {
   size: number;
   life: number;
   maxLife: number;
+  cr: number;
+  cg: number;
+  cb: number;
 }
 
 interface Puff {
@@ -32,6 +35,9 @@ interface Puff {
   grow: number;
   life: number;
   maxLife: number;
+  cr: number;
+  cg: number;
+  cb: number;
 }
 
 interface ShockRing {
@@ -47,8 +53,6 @@ const DEBRIS_AIR_DRAG_PER_SEC = 0.76;
 const DEBRIS_FLOOR_BOUNCE = 0.14;
 const DEBRIS_FLOOR_FRICTION = 0.44;
 const DEBRIS_WALL_BOUNCE = 0.22;
-const DECK_SAFETY_FLOOR_Y = -2.2;
-const DECK_SAFETY_RADIUS_FRAC = 0.75;
 const MERGE_CLUSTER_SIZE = 5;
 const MERGE_CELL_SIZE_M = 1.85;
 const MERGE_INTERVAL_SEC = 0.35;
@@ -59,11 +63,11 @@ export class VoxelDebrisPool {
 
   private voxMesh: THREE.InstancedMesh;
   private voxels: SingleVoxel[] = [];
-  private voxCursor = 0;
+  private activeVoxCount = 0;
 
   private puffMesh: THREE.InstancedMesh;
   private puffs: Puff[] = [];
-  private puffCursor = 0;
+  private activePuffCount = 0;
 
   private shockwaves: ShockRing[] = [];
   private scorchGroup = new THREE.Group();
@@ -72,7 +76,7 @@ export class VoxelDebrisPool {
 
   private dummy = new THREE.Object3D();
   private tmpColor = new THREE.Color();
-  private tmpUp = new THREE.Vector3();
+  private tmpMat = new THREE.Matrix4();
   private zeroMat = new THREE.Matrix4().makeScale(0, 0, 0);
 
   private clampTimer = 0;
@@ -96,6 +100,7 @@ export class VoxelDebrisPool {
     this.voxMesh.frustumCulled = false;
     this.voxMesh.castShadow = false;
     this.voxMesh.receiveShadow = true;
+    this.voxMesh.count = 0;
     for (let i = 0; i < this.maxVoxels; i++) {
       this.voxels.push({
         active: false,
@@ -107,6 +112,7 @@ export class VoxelDebrisPool {
         size: 0.65,
         life: 0,
         maxLife: 1,
+        cr: 180, cg: 176, cb: 164,
       });
       this.voxMesh.setMatrixAt(i, this.zeroMat);
       this.voxMesh.setColorAt(i, new THREE.Color(0xb8b0a4));
@@ -124,6 +130,7 @@ export class VoxelDebrisPool {
     });
     this.puffMesh = new THREE.InstancedMesh(puffGeo, puffMat, this.maxPuffs);
     this.puffMesh.frustumCulled = false;
+    this.puffMesh.count = 0;
     for (let i = 0; i < this.maxPuffs; i++) {
       this.puffs.push({
         active: false,
@@ -133,6 +140,7 @@ export class VoxelDebrisPool {
         grow: 1,
         life: 0,
         maxLife: 1,
+        cr: 0.8, cg: 0.78, cb: 0.75,
       });
       this.puffMesh.setMatrixAt(i, this.zeroMat);
       this.puffMesh.setColorAt(i, new THREE.Color(0xcfc8be));
@@ -166,17 +174,41 @@ export class VoxelDebrisPool {
     this.islandRoot.add(this.scorchGroup);
   }
 
-  private allocateVoxelSlot(): number {
-    let idx = this.voxCursor;
-    for (let step = 0; step < 32; step++) {
-      const probe = (this.voxCursor + step) % this.maxVoxels;
-      if (!this.voxels[probe].active) {
-        idx = probe;
-        break;
-      }
+  private swapRemoveVoxel(idx: number): void {
+    const last = this.activeVoxCount - 1;
+    if (idx < last) {
+      const a = this.voxels[idx];
+      const b = this.voxels[last];
+      this.voxels[idx] = b;
+      this.voxels[last] = a;
+      this.voxMesh.getMatrixAt(last, this.tmpMat);
+      this.voxMesh.setMatrixAt(idx, this.tmpMat);
+      this.tmpColor.setRGB(b.cr / 255, b.cg / 255, b.cb / 255, THREE.SRGBColorSpace);
+      this.voxMesh.setColorAt(idx, this.tmpColor);
+      if (this.voxMesh.instanceColor) this.voxMesh.instanceColor.needsUpdate = true;
     }
-    this.voxCursor = (idx + 1) % this.maxVoxels;
-    return idx;
+    this.voxels[last].active = false;
+    this.voxels[last].settled = false;
+    this.activeVoxCount = last;
+    this.voxMesh.count = last;
+  }
+
+  private swapRemovePuff(idx: number): void {
+    const last = this.activePuffCount - 1;
+    if (idx < last) {
+      const a = this.puffs[idx];
+      const b = this.puffs[last];
+      this.puffs[idx] = b;
+      this.puffs[last] = a;
+      this.puffMesh.getMatrixAt(last, this.tmpMat);
+      this.puffMesh.setMatrixAt(idx, this.tmpMat);
+      this.tmpColor.setRGB(b.cr, b.cg, b.cb);
+      this.puffMesh.setColorAt(idx, this.tmpColor);
+      if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
+    }
+    this.puffs[last].active = false;
+    this.activePuffCount = last;
+    this.puffMesh.count = last;
   }
 
   public spawnVoxel(
@@ -191,7 +223,13 @@ export class VoxelDebrisPool {
     g: number,
     b: number
   ): void {
-    const idx = this.allocateVoxelSlot();
+    let idx: number;
+    if (this.activeVoxCount < this.maxVoxels) {
+      idx = this.activeVoxCount++;
+      this.voxMesh.count = this.activeVoxCount;
+    } else {
+      idx = Math.floor(Math.random() * this.maxVoxels);
+    }
     const v = this.voxels[idx];
     v.active = true;
     v.settled = false;
@@ -210,6 +248,16 @@ export class VoxelDebrisPool {
     v.size = size * (0.84 + Math.random() * 0.24);
     v.life = 0;
     v.maxLife = 26 + Math.random() * 16;
+    v.cr = r;
+    v.cg = g;
+    v.cb = b;
+
+    this.dummy.position.set(wx, wy, wz);
+    this.dummy.rotation.set(v.rx, v.ry, v.rz);
+    this.dummy.scale.setScalar(v.size);
+    this.dummy.updateMatrix();
+    this.voxMesh.setMatrixAt(idx, this.dummy.matrix);
+    this.voxMesh.instanceMatrix.needsUpdate = true;
 
     this.tmpColor.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
     this.voxMesh.setColorAt(idx, this.tmpColor);
@@ -218,9 +266,8 @@ export class VoxelDebrisPool {
 
   public blastVoxels(cx: number, cy: number, cz: number, radius: number, strength: number): void {
     const rSq = radius * radius;
-    for (let i = 0; i < this.maxVoxels; i++) {
+    for (let i = 0; i < this.activeVoxCount; i++) {
       const v = this.voxels[i];
-      if (!v.active) continue;
       const dx = v.px - cx;
       const dy = v.py - cy;
       const dz = v.pz - cz;
@@ -241,9 +288,8 @@ export class VoxelDebrisPool {
   }
 
   public vortexVoxels(cx: number, cy: number, cz: number, radius: number, height: number, dt: number): void {
-    for (let i = 0; i < this.maxVoxels; i++) {
+    for (let i = 0; i < this.activeVoxCount; i++) {
       const v = this.voxels[i];
-      if (!v.active) continue;
       const dx = cx - v.px;
       const dz = cz - v.pz;
       const d = Math.hypot(dx, dz);
@@ -261,9 +307,8 @@ export class VoxelDebrisPool {
 
   public pullVoxels(cx: number, cy: number, cz: number, radius: number, strength: number, dt: number): void {
     const rSq = radius * radius;
-    for (let i = 0; i < this.maxVoxels; i++) {
+    for (let i = 0; i < this.activeVoxCount; i++) {
       const v = this.voxels[i];
-      if (!v.active) continue;
       const dx = cx - v.px;
       const dy = cy - v.py;
       const dz = cz - v.pz;
@@ -280,10 +325,18 @@ export class VoxelDebrisPool {
     }
   }
 
+  private allocatePuffSlot(): number {
+    if (this.activePuffCount < this.maxPuffs) {
+      const idx = this.activePuffCount++;
+      this.puffMesh.count = this.activePuffCount;
+      return idx;
+    }
+    return Math.floor(Math.random() * this.maxPuffs);
+  }
+
   public burstSmokeFire(origin: THREE.Vector3, count: number, radius: number, fireRatio = 0.45): void {
     for (let i = 0; i < count; i++) {
-      const idx = this.puffCursor;
-      this.puffCursor = (this.puffCursor + 1) % this.maxPuffs;
+      const idx = this.allocatePuffSlot();
       const p = this.puffs[idx];
       const isFire = Math.random() < fireRatio;
       p.active = true;
@@ -301,11 +354,12 @@ export class VoxelDebrisPool {
       p.grow = isFire ? 3.5 : 1.4;
 
       if (isFire) {
-        this.tmpColor.setRGB(1.0, 0.48 + Math.random() * 0.35, 0.12);
+        p.cr = 1.0; p.cg = 0.48 + Math.random() * 0.35; p.cb = 0.12;
       } else {
         const g = 0.58 + Math.random() * 0.22;
-        this.tmpColor.setRGB(g * 1.03, g, g * 0.96);
+        p.cr = g * 1.03; p.cg = g; p.cb = g * 0.96;
       }
+      this.tmpColor.setRGB(p.cr, p.cg, p.cb);
       this.puffMesh.setColorAt(idx, this.tmpColor);
     }
     if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
@@ -313,8 +367,7 @@ export class VoxelDebrisPool {
 
   public burstPurpleEnergy(origin: THREE.Vector3, count: number, radius: number, colorMode: 'purple' | 'blue' | 'red' = 'purple'): void {
     for (let i = 0; i < count; i++) {
-      const idx = this.puffCursor;
-      this.puffCursor = (this.puffCursor + 1) % this.maxPuffs;
+      const idx = this.allocatePuffSlot();
       const p = this.puffs[idx];
       p.active = true;
       p.life = 0;
@@ -331,19 +384,20 @@ export class VoxelDebrisPool {
       p.grow = 2.8;
 
       if (colorMode === 'blue') {
-        this.tmpColor.setRGB(0.22, 0.72 + Math.random() * 0.25, 1.0);
+        p.cr = 0.22; p.cg = 0.72 + Math.random() * 0.25; p.cb = 1.0;
       } else if (colorMode === 'red') {
-        this.tmpColor.setRGB(1.0, 0.2 + Math.random() * 0.25, 0.34);
+        p.cr = 1.0; p.cg = 0.2 + Math.random() * 0.25; p.cb = 0.34;
       } else {
         const pick = Math.random();
         if (pick < 0.28) {
-          this.tmpColor.setRGB(0.96, 0.86, 1.0);
+          p.cr = 0.96; p.cg = 0.86; p.cb = 1.0;
         } else if (pick < 0.68) {
-          this.tmpColor.setRGB(0.84, 0.34, 0.96);
+          p.cr = 0.84; p.cg = 0.34; p.cb = 0.96;
         } else {
-          this.tmpColor.setRGB(0.48, 0.22, 0.92);
+          p.cr = 0.48; p.cg = 0.22; p.cb = 0.92;
         }
       }
+      this.tmpColor.setRGB(p.cr, p.cg, p.cb);
       this.puffMesh.setColorAt(idx, this.tmpColor);
     }
     if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
@@ -353,9 +407,9 @@ export class VoxelDebrisPool {
     this.clampBuckets.clear();
     const invCell = 1 / MERGE_CELL_SIZE_M;
 
-    for (let i = 0; i < this.maxVoxels; i++) {
+    for (let i = 0; i < this.activeVoxCount; i++) {
       const v = this.voxels[i];
-      if (!v.active || !v.settled) continue;
+      if (!v.settled) continue;
       const gx = Math.floor(v.px * invCell) + 512;
       const gy = Math.floor(v.py * invCell) + 512;
       const gz = Math.floor(v.pz * invCell) + 512;
@@ -368,7 +422,7 @@ export class VoxelDebrisPool {
       list.push(i);
     }
 
-    let anyClamped = false;
+    const victims: number[] = [];
     const invCluster = 1 / MERGE_CLUSTER_SIZE;
     for (const list of this.clampBuckets.values()) {
       if (list.length < MERGE_CLUSTER_SIZE) continue;
@@ -385,9 +439,7 @@ export class VoxelDebrisPool {
           mx += vv.px;
           my += vv.py;
           mz += vv.pz;
-          vv.active = false;
-          vv.settled = false;
-          this.voxMesh.setMatrixAt(victimIdx, this.zeroMat);
+          victims.push(victimIdx);
           this.totalClampedCount++;
         }
 
@@ -402,32 +454,23 @@ export class VoxelDebrisPool {
         this.dummy.scale.set(vS.size, vS.size, vS.size);
         this.dummy.updateMatrix();
         this.voxMesh.setMatrixAt(sIdx, this.dummy.matrix);
-        anyClamped = true;
       }
     }
-    return anyClamped;
-  }
 
-  private applyDeckSafetyFloor(v: SingleVoxel, invRx2: number, invRy2: number): void {
-    if (v.px * v.px * invRx2 + v.pz * v.pz * invRy2 > DECK_SAFETY_RADIUS_FRAC) return;
-    const deckY =
-      this.tmpUp.y > 0.2
-        ? -(this.tmpUp.x * v.px + this.tmpUp.z * v.pz) / this.tmpUp.y + DECK_SAFETY_FLOOR_Y
-        : DECK_SAFETY_FLOOR_Y;
-    if (v.py < deckY && v.py > deckY - 6 && v.vy < 0) {
-      v.py = deckY;
-      v.vy *= -DEBRIS_FLOOR_BOUNCE;
-      v.vx *= DEBRIS_FLOOR_FRICTION;
-      v.vz *= DEBRIS_FLOOR_FRICTION;
+    if (victims.length === 0) return false;
+    victims.sort((a, b) => b - a);
+    for (let i = 0; i < victims.length; i++) {
+      this.swapRemoveVoxel(victims[i]);
     }
+    return true;
   }
 
   public getActiveVoxelCount(): number {
-    let n = 0;
-    for (let i = 0; i < this.maxVoxels; i++) {
-      if (this.voxels[i].active) n++;
-    }
-    return n;
+    return this.activeVoxCount;
+  }
+
+  public hasActiveEffects(): boolean {
+    return this.activeVoxCount > 0 || this.activePuffCount > 0 || this.shockwaves.length > 0;
   }
 
   public spawnShockwave(origin: THREE.Vector3, maxRadius: number, colorHex = 0xffaa44): void {
@@ -459,43 +502,33 @@ export class VoxelDebrisPool {
 
   public update(
     dt: number,
-    islandRx: number,
-    islandRy: number,
-    islandQuat?: THREE.Quaternion,
     isSolidWorld?: (wx: number, wy: number, wz: number) => boolean
   ): void {
     if (dt <= 0) return;
 
-    this.tmpUp.set(0, 1, 0);
-    if (islandQuat) this.tmpUp.applyQuaternion(islandQuat).normalize();
-    const isTilted = this.tmpUp.y < 0.975;
-
     let voxDirty = false;
-    const invRx2 = 1 / (islandRx * islandRx);
-    const invRy2 = 1 / (islandRy * islandRy);
+    const airDamp = Math.pow(DEBRIS_AIR_DRAG_PER_SEC, dt);
 
-    for (let i = 0; i < this.maxVoxels; i++) {
+    for (let i = this.activeVoxCount - 1; i >= 0; i--) {
       const v = this.voxels[i];
-      if (!v.active) continue;
       v.life += dt;
       if (v.life >= v.maxLife || v.py < -320) {
-        v.active = false;
-        this.voxMesh.setMatrixAt(i, this.zeroMat);
+        this.swapRemoveVoxel(i);
         voxDirty = true;
         continue;
       }
-      if (v.settled && !isTilted && v.life < v.maxLife * 0.88) continue;
-      if (v.settled && isTilted) v.settled = false;
+      if (v.settled) {
+        if (isSolidWorld && !isSolidWorld(v.px, v.py - v.size * 0.55, v.pz)) {
+          v.settled = false;
+        } else if (v.life < v.maxLife * 0.88) {
+          continue;
+        }
+      }
 
       voxDirty = true;
       v.vy -= DEBRIS_GRAVITY_MPS2 * dt;
-      const airDamp = Math.pow(DEBRIS_AIR_DRAG_PER_SEC, dt);
       v.vx *= airDamp;
       v.vz *= airDamp;
-      if (isTilted) {
-        v.vx += this.tmpUp.x * 26.0 * dt;
-        v.vz += this.tmpUp.z * 26.0 * dt;
-      }
       const nextX = v.px + v.vx * dt;
       const nextY = v.py + v.vy * dt;
       const nextZ = v.pz + v.vz * dt;
@@ -503,9 +536,7 @@ export class VoxelDebrisPool {
       v.ry += v.rvy * dt;
       v.rz += v.rvz * dt;
 
-      let hitStatic = false;
       if (isSolidWorld && isSolidWorld(nextX, nextY - v.size * 0.35, nextZ)) {
-        hitStatic = true;
         if (isSolidWorld(v.px, nextY - v.size * 0.35, v.pz)) {
           v.vy = Math.abs(v.vy) > 2.2 ? -v.vy * DEBRIS_FLOOR_BOUNCE : 0;
           v.vx *= DEBRIS_FLOOR_FRICTION;
@@ -515,7 +546,7 @@ export class VoxelDebrisPool {
           v.rvz *= 0.4;
           v.px = nextX;
           v.pz = nextZ;
-          if (!isTilted && Math.abs(v.vy) < 1.2 && Math.hypot(v.vx, v.vz) < 1.0) {
+          if (Math.abs(v.vy) < 1.2 && Math.hypot(v.vx, v.vz) < 1.0) {
             v.vx = v.vy = v.vz = 0;
             v.rvx = v.rvy = v.rvz = 0;
             v.settled = true;
@@ -531,10 +562,6 @@ export class VoxelDebrisPool {
         v.pz = nextZ;
       }
 
-      if (!hitStatic) {
-        this.applyDeckSafetyFloor(v, invRx2, invRy2);
-      }
-
       const fade = v.life > v.maxLife * 0.88 ? 1 - (v.life - v.maxLife * 0.88) / (v.maxLife * 0.12) : 1;
       const sc = Math.max(0.01, v.size * fade);
       this.dummy.position.set(v.px, v.py, v.pz);
@@ -545,7 +572,7 @@ export class VoxelDebrisPool {
     }
 
     this.clampTimer += dt;
-    if (this.clampTimer >= MERGE_INTERVAL_SEC) {
+    if (this.clampTimer >= MERGE_INTERVAL_SEC && this.activeVoxCount >= MERGE_CLUSTER_SIZE) {
       this.clampTimer = 0;
       if (this.mergeSettledVoxelClusters()) {
         voxDirty = true;
@@ -555,24 +582,22 @@ export class VoxelDebrisPool {
     if (voxDirty) this.voxMesh.instanceMatrix.needsUpdate = true;
 
     let puffDirty = false;
-    for (let i = 0; i < this.maxPuffs; i++) {
+    const puffDamp = Math.pow(0.25, dt);
+    for (let i = this.activePuffCount - 1; i >= 0; i--) {
       const p = this.puffs[i];
-      if (!p.active) continue;
       puffDirty = true;
       p.life += dt;
       if (p.life >= p.maxLife) {
-        p.active = false;
-        this.puffMesh.setMatrixAt(i, this.zeroMat);
+        this.swapRemovePuff(i);
         continue;
       }
       const t = p.life / p.maxLife;
       p.px += p.vx * dt;
       p.py += p.vy * dt;
       p.pz += p.vz * dt;
-      const damp = Math.pow(0.25, dt);
-      p.vx *= damp;
-      p.vy *= damp;
-      p.vz *= damp;
+      p.vx *= puffDamp;
+      p.vy *= puffDamp;
+      p.vz *= puffDamp;
       const sc = Math.max(0.01, (p.scale + p.grow * p.life) * (1 - t * t));
       this.dummy.position.set(p.px, p.py, p.pz);
       this.dummy.rotation.set(t * 2, t * 3, 0);
@@ -602,18 +627,18 @@ export class VoxelDebrisPool {
   public reset(): void {
     this.clampTimer = 0;
     this.totalClampedCount = 0;
-    for (let i = 0; i < this.maxVoxels; i++) {
+    for (let i = 0; i < this.activeVoxCount; i++) {
       this.voxels[i].active = false;
       this.voxels[i].settled = false;
-      this.voxMesh.setMatrixAt(i, this.zeroMat);
     }
-    this.voxMesh.instanceMatrix.needsUpdate = true;
+    this.activeVoxCount = 0;
+    this.voxMesh.count = 0;
 
-    for (let i = 0; i < this.maxPuffs; i++) {
+    for (let i = 0; i < this.activePuffCount; i++) {
       this.puffs[i].active = false;
-      this.puffMesh.setMatrixAt(i, this.zeroMat);
     }
-    this.puffMesh.instanceMatrix.needsUpdate = true;
+    this.activePuffCount = 0;
+    this.puffMesh.count = 0;
 
     for (const sw of this.shockwaves) {
       this.scene.remove(sw.mesh);

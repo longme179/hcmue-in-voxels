@@ -433,6 +433,13 @@ export class SceneAtmosphere {
       for (const pl of this.nightAccentLights) pl.intensity = 420;
     }
     this.applyEnvIntensity();
+    this.markShadowsDirty();
+  }
+
+  public markShadowsDirty(): void {
+    if (this.renderer.shadowMap.enabled) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
   }
 
   private applyEnvIntensity(): void {
@@ -462,6 +469,7 @@ export class SceneAtmosphere {
       this.sunLight.castShadow = false;
     }
     this.resize(window.innerWidth, window.innerHeight);
+    this.markShadowsDirty();
   }
 
   public render(camera: THREE.PerspectiveCamera): void {

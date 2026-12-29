@@ -24,6 +24,7 @@ export class SandboxApp {
   private timeScale: TimeScale = 1;
   private rafId = 0;
   private lastTime = 0;
+  private shadowRefreshCooldown = 0;
 
   constructor(canvas: HTMLCanvasElement, toolCallbacks: ToolStateCallbacks = {}) {
     this.renderer = new THREE.WebGLRenderer({
@@ -38,6 +39,8 @@ export class SandboxApp {
     this.renderer.toneMappingExposure = 0.96;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
 
     this.scene = new THREE.Scene();
     this.cameraRig = new CameraRig(canvas);
@@ -50,6 +53,7 @@ export class SandboxApp {
 
   public async init(onProgress: (p: LoadProgress) => void): Promise<void> {
     await this.voxelWorld.loadAndInit(onProgress, (url) => this.atmosphere.loadEnvironmentHDR(url));
+    this.atmosphere.markShadowsDirty();
     this.lastTime = performance.now();
     this.loop(this.lastTime);
   }
@@ -70,8 +74,17 @@ export class SandboxApp {
     this.cameraRig.update(realDt);
     this.atmosphere.update(simDt > 0 ? simDt : realDt * 0.12);
     this.tools.update(simDt, realDt);
+    let sceneMutated = false;
     if (simDt > 0) {
-      this.voxelWorld.step(simDt);
+      sceneMutated = this.voxelWorld.step(simDt);
+    }
+
+    if (sceneMutated) {
+      this.shadowRefreshCooldown -= realDt;
+      if (this.shadowRefreshCooldown <= 0) {
+        this.atmosphere.markShadowsDirty();
+        this.shadowRefreshCooldown = 1 / 30;
+      }
     }
 
     this.atmosphere.render(this.cameraRig.camera);
@@ -116,6 +129,7 @@ export class SandboxApp {
   public resetIsland(): void {
     this.tools.reset();
     this.voxelWorld.reset();
+    this.atmosphere.markShadowsDirty();
   }
 
   public dispose(): void {
