@@ -13,7 +13,7 @@ Browser 3D voxel destruction sandbox built with Three.js, TypeScript, and Rapier
   - `3` Tornado: wandering vortex pulling voxel chunks and debris.
   - `4` Purple: voxelized Hollow Purple (Blue and Red convergence into an imaginary-mass erasure orb, 100% and 200% modes).
   - `5` Laser: piercing cutting beam and remote C4 charges.
-  - `6` Incursion: Avengers Doomsday multiversal incursion with bleeding crimson sky, emerald Doom rift, descending inverted voxel Earth, upward gravitational shear, and collision cataclysm.
+  - `6` Incursion: overhead orange-black portal opens ~420 m above the campus, spawning a full-scale 1:1 upside-down voxel clone of the main island that descends into a permanent two-way voxel-and-physics collision under an apocalyptic sky until Reset.
 - **Pixel-Art UI**: 9-slice frames and icons exported from Pixelorama (`pipeline/draw_pixel_ui.mjs`), with Sunset lighting and Medium graphics quality enabled by default.
 
 ## Commands

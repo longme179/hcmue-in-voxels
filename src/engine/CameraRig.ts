@@ -87,7 +87,7 @@ export class CameraRig {
     this.controls.dampingFactor = 0.075;
     this.controls.maxDistance = 2100;
     this.controls.minDistance = 5;
-    this.controls.maxPolarAngle = Math.PI * 0.82;
+    this.controls.maxPolarAngle = Math.PI * 0.92;
     this.controls.screenSpacePanning = true;
     this.controls.update();
 

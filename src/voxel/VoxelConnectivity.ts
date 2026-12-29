@@ -53,7 +53,8 @@ export function extractDisconnectedVoxelIslands(
   sz: number,
   chunkSize: number,
   groundRows = 1,
-  minIslandVoxels = 8
+  minIslandVoxels = 8,
+  anchorTop = false
 ): ConnectivityResult {
   const total = sx * sy * sz;
   ensureScratch(total);
@@ -68,10 +69,11 @@ export function extractDisconnectedVoxelIslands(
   let qHead = 0;
   let qTail = 0;
 
-  const maxGY = Math.min(sy - 1, groundRows);
+  const yStart = anchorTop ? Math.max(0, sy - 1 - groundRows) : 0;
+  const yEnd = anchorTop ? sy - 1 : Math.min(sy - 1, groundRows);
   for (let x = 0; x < sx; x++) {
     const xOff = x * strideX;
-    for (let y = 0; y <= maxGY; y++) {
+    for (let y = yStart; y <= yEnd; y++) {
       const xyOff = xOff + y * strideY;
       for (let z = 0; z < sz; z++) {
         const idx = xyOff + z;

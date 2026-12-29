@@ -14,7 +14,7 @@ async function bootstrap(): Promise<void> {
   const app = new SandboxApp(canvas, {
     onC4CountChange: (count) => hud?.setC4Count(count),
     onActiveTornadoCountChange: (count) => hud?.setTornadoCount(count),
-    onIncursionStateChange: (active) => hud?.setIncursionActive(active),
+    onIncursionStateChange: (state) => hud?.setIncursionState(state),
   });
 
   (window as unknown as Record<string, unknown>).__SANDBOX__ = app;

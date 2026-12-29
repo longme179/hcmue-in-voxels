@@ -1,5 +1,6 @@
 import { CAMERA_PRESETS } from '../engine/CameraRig';
 import type { SandboxApp } from '../engine/SandboxApp';
+import type { IncursionState } from '../tools/ToolManager';
 import type { CameraMode, LightingMode, ProjectileKind, QualityPreset, TimeScale, ToolId } from '../types';
 
 interface ToolDef {
@@ -34,7 +35,7 @@ export class SandboxHUD {
   private settingsOpen = false;
   private c4Count = 0;
   private tornadoCount = 0;
-  private incursionActive = false;
+  private incursionState: IncursionState = 'idle';
 
   constructor(root: HTMLElement, app: SandboxApp) {
     this.root = root;
@@ -200,8 +201,8 @@ export class SandboxHUD {
     if (this.activeTool === 'tornado') this.renderSubpanel();
   }
 
-  public setIncursionActive(active: boolean): void {
-    this.incursionActive = active;
+  public setIncursionState(state: IncursionState): void {
+    this.incursionState = state;
     if (this.activeTool === 'incursion') this.renderSubpanel();
   }
 
@@ -224,7 +225,7 @@ export class SandboxHUD {
   private resetIsland(): void {
     this.c4Count = 0;
     this.tornadoCount = 0;
-    this.incursionActive = false;
+    this.incursionState = 'idle';
     this.app.resetIsland();
     this.renderSubpanel();
   }
@@ -340,17 +341,26 @@ export class SandboxHUD {
 
     if (this.activeTool === 'incursion') {
       this.subBarEl.classList.remove('hidden');
-      this.subBarEl.innerHTML = this.incursionActive
-        ? `<button class="px-btn danger" id="btn-incursion-abort">Abort</button>`
-        : `<button class="px-btn warm" id="btn-incursion-trigger">
+      if (this.incursionState === 'idle') {
+        this.subBarEl.innerHTML = `<button class="px-btn warm" id="btn-incursion-trigger">
              <img class="px-icon px-icon-16" src="./ui/icon_incursion.png" alt="Incursion" />Trigger
            </button>`;
-      this.subBarEl.querySelector('#btn-incursion-trigger')?.addEventListener('click', () => {
-        this.app.tools.triggerIncursionAtCenter();
-      });
-      this.subBarEl.querySelector('#btn-incursion-abort')?.addEventListener('click', () => {
-        this.app.tools.abortIncursion();
-      });
+        this.subBarEl.querySelector('#btn-incursion-trigger')?.addEventListener('click', () => {
+          this.app.tools.triggerIncursionAtCenter();
+        });
+      } else if (this.incursionState === 'active') {
+        this.subBarEl.innerHTML = `<button class="px-btn danger" id="btn-incursion-abort">Abort</button>`;
+        this.subBarEl.querySelector('#btn-incursion-abort')?.addEventListener('click', () => {
+          this.app.tools.abortIncursion();
+        });
+      } else {
+        this.subBarEl.innerHTML = `<button class="px-btn danger" id="btn-incursion-reset">
+             <img class="px-icon px-icon-16" src="./ui/icon_reset.png" alt="Reset" />Reset
+           </button>`;
+        this.subBarEl.querySelector('#btn-incursion-reset')?.addEventListener('click', () => {
+          this.resetIsland();
+        });
+      }
       return;
     }
 

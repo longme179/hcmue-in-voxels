@@ -365,26 +365,6 @@ export class VoxelDebrisPool {
     if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
   }
 
-  public liftVoxelsForIncursion(cx: number, cy: number, cz: number, radius: number, strength: number, dt: number): void {
-    const rSq = radius * radius;
-    for (let i = 0; i < this.activeVoxCount; i++) {
-      const v = this.voxels[i];
-      const dx = cx - v.px;
-      const dz = cz - v.pz;
-      const dSq = dx * dx + dz * dz;
-      if (dSq > rSq || v.py > cy) continue;
-      const d = Math.sqrt(dSq);
-      const fall = 1 - d / radius;
-      v.settled = false;
-      v.vy += (DEBRIS_GRAVITY_MPS2 + strength * (0.45 + fall * 0.9)) * dt;
-      if (d > 2) {
-        const inv = 1 / d;
-        v.vx += (dx * inv * 6 - dz * inv * 12) * fall * dt;
-        v.vz += (dz * inv * 6 + dx * inv * 12) * fall * dt;
-      }
-    }
-  }
-
   public burstIncursionEnergy(origin: THREE.Vector3, count: number, radius: number): void {
     for (let i = 0; i < count; i++) {
       const idx = this.allocatePuffSlot();
@@ -405,11 +385,13 @@ export class VoxelDebrisPool {
 
       const pick = Math.random();
       if (pick < 0.42) {
-        p.cr = 0.12; p.cg = 0.95; p.cb = 0.58;
-      } else if (pick < 0.78) {
-        p.cr = 0.96; p.cg = 0.16; p.cb = 0.28;
+        p.cr = 0.98; p.cg = 0.42; p.cb = 0.08;
+      } else if (pick < 0.72) {
+        p.cr = 0.99; p.cg = 0.72; p.cb = 0.16;
+      } else if (pick < 0.90) {
+        p.cr = 0.14; p.cg = 0.08; p.cb = 0.07;
       } else {
-        p.cr = 0.96; p.cg = 0.94; p.cb = 1.0;
+        p.cr = 0.92; p.cg = 0.22; p.cb = 0.06;
       }
       this.tmpColor.setRGB(p.cr, p.cg, p.cb);
       this.puffMesh.setColorAt(idx, this.tmpColor);

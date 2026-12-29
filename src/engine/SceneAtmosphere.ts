@@ -79,13 +79,13 @@ export class SceneAtmosphere {
   private baseStarIntensity = 0.25;
   private incursionIntensity = 0;
 
-  private readonly incTopColor = new THREE.Color(0x1f0524);
-  private readonly incMidColor = new THREE.Color(0xb91c1c);
-  private readonly incBottomColor = new THREE.Color(0x3b0718);
-  private readonly incSunColor = new THREE.Color(0x34d399);
-  private readonly incSunLightColor = new THREE.Color(0xff4d4d);
-  private readonly incFogColor = new THREE.Color(0x7f1d1d);
-  private readonly incCloudColor = new THREE.Color(0xd96b75);
+  private readonly incTopColor = new THREE.Color(0x0b0504);
+  private readonly incMidColor = new THREE.Color(0x8c2808);
+  private readonly incBottomColor = new THREE.Color(0x1b0805);
+  private readonly incSunColor = new THREE.Color(0xff7a1a);
+  private readonly incSunLightColor = new THREE.Color(0xff6b26);
+  private readonly incFogColor = new THREE.Color(0x4a1608);
+  private readonly incCloudColor = new THREE.Color(0x6e311d);
 
   constructor(scene: THREE.Scene, renderer: THREE.WebGLRenderer) {
     this.scene = scene;
@@ -472,11 +472,11 @@ export class SceneAtmosphere {
     this.skyUniforms.uSunColor.value.copy(this.baseSunColor).lerp(this.incSunColor, t);
     this.skyUniforms.uStarIntensity.value = this.baseStarIntensity + (0.65 - this.baseStarIntensity) * t;
     this.sunLight.color.copy(this.baseSunLightColor).lerp(this.incSunLightColor, t);
-    this.sunLight.intensity = this.baseSunIntensity + (2.35 - this.baseSunIntensity) * t;
+    this.sunLight.intensity = this.baseSunIntensity + (1.75 - this.baseSunIntensity) * t;
     this.cloudMat.color.copy(this.baseCloudColor).lerp(this.incCloudColor, t);
     const fog = this.scene.fog as THREE.FogExp2;
     fog.color.copy(this.baseFogColor).lerp(this.incFogColor, t);
-    fog.density = this.baseFogDensity + (0.00042 - this.baseFogDensity) * t;
+    fog.density = this.baseFogDensity + (0.00038 - this.baseFogDensity) * t;
   }
 
   public markShadowsDirty(): void {

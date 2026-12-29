@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import type { ProjectileKind } from '../types';
-import { buildGreedyVoxelGeometry } from '../voxel/VoxelGreedyMesher';
 
 export function createProjectileMesh(kind: ProjectileKind): {
   mesh: THREE.Object3D;
@@ -411,154 +410,14 @@ export interface IncursionVisualRig {
   };
   portalRings: THREE.InstancedMesh[];
   portalShards: THREE.InstancedMesh;
-  invertedWorld: THREE.Group;
-  invertedWorldMat: THREE.MeshStandardMaterial;
-  clipPlane: THREE.Plane;
   lightningBolts: THREE.Group[];
   impactFlash: THREE.InstancedMesh;
-}
-
-let cachedInvertedIslandGeo: THREE.BufferGeometry | null = null;
-
-function getInvertedIslandGeometry(): THREE.BufferGeometry {
-  if (cachedInvertedIslandGeo) return cachedInvertedIslandGeo;
-
-  const sx = 68;
-  const sy = 36;
-  const sz = 78;
-  const vs = 3.6;
-  const grid = new Uint8Array(sx * sy * sz);
-  const strideY = sz;
-  const strideX = sy * sz;
-
-  const pal: [r: number, g: number, b: number, kind: number][] = [
-    [0, 0, 0, 0],
-    [68, 128, 56, 5],
-    [52, 104, 46, 5],
-    [116, 72, 54, 7],
-    [142, 68, 52, 7],
-    [82, 74, 86, 7],
-    [54, 48, 62, 7],
-    [98, 94, 96, 0],
-    [226, 214, 200, 0],
-    [186, 152, 122, 0],
-    [112, 142, 168, 2],
-    [232, 64, 74, 6],
-    [32, 224, 148, 6],
-    [88, 62, 46, 4],
-  ];
-
-  const cx = sx * 0.5;
-  const cz = sz * 0.5;
-  const deckY = 14;
-
-  for (let x = 0; x < sx; x++) {
-    for (let z = 0; z < sz; z++) {
-      const dx = (x - cx) / (sx * 0.44);
-      const dz = (z - cz) / (sz * 0.44);
-      const ang = Math.atan2(dz, dx);
-      const jitter = 0.08 * Math.sin(5 * ang + 0.4) + 0.05 * Math.cos(9 * ang - 1.0);
-      const normR = Math.hypot(dx, dz) - jitter;
-      if (normR > 1.0) continue;
-
-      const inUrban = Math.abs(x - cx) <= 21 && Math.abs(z - cz) <= 25;
-      const taper = Math.max(0, 1 - Math.pow(Math.max(0, normR), 1.6));
-      const crag =
-        3.2 * Math.sin(x * 0.24 + 0.5) * Math.cos(z * 0.22 - 0.3) +
-        2.0 * Math.cos(x * 0.45 - z * 0.42);
-      const spireTop = Math.min(sy - 1, Math.max(deckY + 2, Math.round(deckY + 2 + taper * 16 + taper * crag)));
-      const hillDrop = inUrban
-        ? 0
-        : Math.max(0, Math.round((1.5 + 1.4 * Math.sin(x * 0.22) * Math.cos(z * 0.2)) * (1 - normR * 0.6)));
-      const surfaceY = deckY - hillDrop;
-
-      const isCrimsonFault = Math.abs(Math.sin(x * 0.28 + z * 0.21)) < 0.06;
-      const isDoomFault = Math.abs(Math.cos(x * 0.25 - z * 0.31)) < 0.05;
-
-      for (let y = surfaceY; y <= spireTop; y++) {
-        const depthFromSurface = y - surfaceY;
-        let pid: number;
-        if (depthFromSurface === 0) {
-          pid = inUrban ? 7 : (x + z) % 2 === 0 ? 1 : 2;
-        } else if (isDoomFault && depthFromSurface > 2 && depthFromSurface < 9) {
-          pid = 12;
-        } else if (isCrimsonFault && depthFromSurface > 1 && depthFromSurface < 10) {
-          pid = 11;
-        } else if (depthFromSurface <= 1) {
-          pid = 3;
-        } else if (depthFromSurface <= 4) {
-          pid = 4;
-        } else if (depthFromSurface <= 10) {
-          pid = 5;
-        } else {
-          pid = 6;
-        }
-        grid[x * strideX + y * strideY + z] = pid;
-      }
-
-      if (!inUrban && normR < 0.86 && x % 4 === 0 && z % 4 === 0) {
-        const h = ((x * 73856093) ^ (z * 19349663)) & 0xff;
-        if (h < 72 && surfaceY >= 4) {
-          grid[x * strideX + (surfaceY - 1) * strideY + z] = 13;
-          for (let tx = -1; tx <= 1; tx++) {
-            for (let tz = -1; tz <= 1; tz++) {
-              const nx = x + tx;
-              const nz = z + tz;
-              if (nx >= 0 && nx < sx && nz >= 0 && nz < sz) {
-                grid[nx * strideX + (surfaceY - 2) * strideY + nz] = (nx + nz) % 2 === 0 ? 1 : 2;
-              }
-            }
-          }
-          grid[x * strideX + (surfaceY - 3) * strideY + z] = 2;
-        }
-      }
-    }
-  }
-
-  const stampInvertedBuilding = (
-    bx: number, bz: number, bw: number, bd: number, bh: number, wallPid: number, glassPid: number, roofPid: number
-  ) => {
-    const x0 = Math.max(1, Math.floor(cx + bx - bw * 0.5));
-    const x1 = Math.min(sx - 2, Math.ceil(cx + bx + bw * 0.5));
-    const z0 = Math.max(1, Math.floor(cz + bz - bd * 0.5));
-    const z1 = Math.min(sz - 2, Math.ceil(cz + bz + bd * 0.5));
-    const yBot = Math.max(0, deckY - bh);
-    for (let x = x0; x <= x1; x++) {
-      for (let z = z0; z <= z1; z++) {
-        for (let y = yBot; y < deckY; y++) {
-          const isEdge = x === x0 || x === x1 || z === z0 || z === z1;
-          const isRoof = y === yBot;
-          const isWin = isEdge && !isRoof && (deckY - y) % 2 === 0 && (x + z) % 2 === 0;
-          grid[x * strideX + y * strideY + z] = isRoof ? roofPid : isWin ? glassPid : wallPid;
-        }
-      }
-    }
-  };
-
-  stampInvertedBuilding(3, 12, 16, 4, 5, 8, 10, 9);
-  stampInvertedBuilding(3, 4, 15, 5, 6, 9, 10, 8);
-  stampInvertedBuilding(14, 9, 6, 12, 5, 8, 10, 9);
-  stampInvertedBuilding(1, -4, 7, 7, 8, 8, 10, 12);
-  stampInvertedBuilding(-15, 9, 8, 7, 13, 8, 10, 11);
-  stampInvertedBuilding(-2, 20, 18, 6, 5, 9, 10, 8);
-  stampInvertedBuilding(12, -16, 14, 8, 6, 8, 10, 9);
-  stampInvertedBuilding(-13, -12, 9, 9, 5, 9, 10, 8);
-  stampInvertedBuilding(-13, 20, 8, 7, 4, 8, 10, 9);
-  stampInvertedBuilding(14, 19, 8, 6, 4, 9, 10, 8);
-
-  const geo = buildGreedyVoxelGeometry(
-    grid, sx, sy, sz, pal, vs,
-    0, 0, 0, sx, sy, sz,
-    -cx * vs, -deckY * vs, -cz * vs
-  );
-  cachedInvertedIslandGeo = geo ?? new THREE.BoxGeometry(120, 40, 120);
-  return cachedInvertedIslandGeo;
 }
 
 function buildPortalRingXY(radiusVox: number, cellSize: number, colors: number[], opacity: number, jitterAmt = 0): THREE.InstancedMesh {
   const seen = new Set<string>();
   const coords: [number, number, number][] = [];
-  const steps = Math.max(48, radiusVox * 10);
+  const steps = Math.max(64, radiusVox * 10);
   for (let i = 0; i < steps; i++) {
     const a = (i / steps) * Math.PI * 2;
     const radJ = radiusVox + (jitterAmt > 0 ? Math.sin(a * 7 + i) * jitterAmt : 0);
@@ -597,6 +456,7 @@ export function createIncursionVisual(): IncursionVisualRig {
   const group = new THREE.Group();
 
   const portalGroup = new THREE.Group();
+  portalGroup.rotation.x = Math.PI / 2;
   const portalUniforms = {
     uTime: { value: 0 },
     uOpacity: { value: 1 },
@@ -627,70 +487,69 @@ export function createIncursionVisual(): IncursionVisualRig {
       void main() {
         float r = length(vUv);
         if (r > 1.0) discard;
-        float ang = atan(vUv.y, vUv.x);
 
-        vec2 qUv = floor(vUv * 42.0) / 42.0;
+        vec2 qUv = floor(vUv * 56.0) / 56.0;
         float qr = length(qUv);
         float qAng = atan(qUv.y, qUv.x);
 
-        float swirl1 = sin(qAng * 6.0 - qr * 16.0 + uTime * 3.8);
-        float swirl2 = cos(qAng * 10.0 + qr * 22.0 - uTime * 5.2);
-        float cracks = smoothstep(0.72, 0.96, abs(sin(qAng * 9.0 + sin(qr * 12.0 - uTime * 2.4) * 1.4)));
-        float sparkle = step(0.92, hash21(floor(qUv * 42.0) + floor(uTime * 6.0)));
+        float swirl1 = sin(qAng * 7.0 - qr * 18.0 + uTime * 3.1);
+        float swirl2 = cos(qAng * 11.0 + qr * 24.0 - uTime * 4.4);
+        float flames = smoothstep(0.66, 0.96, abs(sin(qAng * 8.0 + sin(qr * 14.0 - uTime * 2.2) * 1.6)));
+        float ember = step(0.915, hash21(floor(qUv * 56.0) + floor(uTime * 5.0)));
 
-        vec3 voidCol = vec3(0.05, 0.01, 0.09);
-        vec3 purpleCol = vec3(0.36, 0.06, 0.48);
-        vec3 crimsonCol = vec3(0.88, 0.12, 0.22);
-        vec3 doomGreen = vec3(0.10, 0.95, 0.56);
-        vec3 hotWhite = vec3(0.95, 1.0, 0.96);
+        vec3 voidBlack = vec3(0.015, 0.008, 0.006);
+        vec3 charredAsh = vec3(0.11, 0.04, 0.02);
+        vec3 burntOrange = vec3(0.86, 0.28, 0.04);
+        vec3 moltenAmber = vec3(1.0, 0.56, 0.08);
+        vec3 hotGold = vec3(1.0, 0.88, 0.55);
 
-        vec3 col = mix(voidCol, purpleCol, smoothstep(0.15, 0.72, qr) * (0.55 + 0.45 * swirl1));
-        col = mix(col, crimsonCol, smoothstep(0.45, 0.90, qr) * (0.5 + 0.5 * swirl2));
-        col = mix(col, doomGreen, cracks * smoothstep(0.28, 0.95, qr) * 0.85);
-        col += doomGreen * smoothstep(0.76, 0.94, r) * 1.35;
-        col += hotWhite * smoothstep(0.86, 0.96, r) * 0.95;
-        col += mix(crimsonCol, doomGreen, 0.5) * sparkle * 0.65;
+        vec3 col = mix(voidBlack, charredAsh, smoothstep(0.18, 0.65, qr) * (0.45 + 0.55 * swirl1));
+        col = mix(col, burntOrange, smoothstep(0.46, 0.90, qr) * (0.45 + 0.55 * swirl2));
+        col = mix(col, moltenAmber, flames * smoothstep(0.32, 0.95, qr) * 0.82);
+        col += burntOrange * smoothstep(0.76, 0.93, r) * 1.35;
+        col += hotGold * smoothstep(0.86, 0.96, r) * 0.95;
+        col += mix(burntOrange, hotGold, 0.55) * ember * smoothstep(0.25, 0.95, qr) * 0.72;
 
         float edgeFade = 1.0 - smoothstep(0.90, 1.0, r);
-        float alpha = clamp((0.88 * smoothstep(0.0, 0.18, r) + 0.22) * edgeFade, 0.0, 1.0) * uOpacity;
+        float alpha = clamp((0.94 * smoothstep(0.0, 0.16, r) + 0.30) * edgeFade, 0.0, 1.0) * uOpacity;
         gl_FragColor = vec4(col, alpha);
       }
     `,
   });
-  const portalDisc = new THREE.Mesh(new THREE.CircleGeometry(155, 64), portalDiscMat);
+  const portalDisc = new THREE.Mesh(new THREE.CircleGeometry(355, 72), portalDiscMat);
   portalGroup.add(portalDisc);
 
   const portalRings: THREE.InstancedMesh[] = [
-    buildPortalRingXY(24, 6.2, [0xffffff, 0x6ee7b7, 0x34d399], 0.96, 0.4),
-    buildPortalRingXY(27, 6.2, [0x10b981, 0x34d399, 0x059669], 0.9, 1.2),
-    buildPortalRingXY(30, 6.4, [0xdc2626, 0xfb7185, 0x991b1b], 0.82, 1.8),
-    buildPortalRingXY(34, 6.6, [0x7e22ce, 0x10b981, 0xef4444], 0.66, 2.5),
+    buildPortalRingXY(31, 10.6, [0xfff7ed, 0xfbbf24, 0xf97316], 0.96, 0.45),
+    buildPortalRingXY(34, 10.8, [0xf97316, 0xea580c, 0xc2410c], 0.92, 1.25),
+    buildPortalRingXY(37, 11.2, [0x110a08, 0x1c1210, 0x9a3412, 0xea580c], 0.88, 1.9),
+    buildPortalRingXY(40, 11.6, [0x090605, 0x7c2d12, 0xf97316, 0x18100d], 0.76, 2.6),
   ];
-  portalRings[0].position.z = 4;
+  portalRings[0].position.z = 5;
   portalRings[1].position.z = 1;
-  portalRings[2].position.z = -3;
-  portalRings[3].position.z = -7;
+  portalRings[2].position.z = -5;
+  portalRings[3].position.z = -11;
   for (const ring of portalRings) portalGroup.add(ring);
 
-  const shardCount = 72;
+  const shardCount = 88;
   const shardMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
     transparent: true,
-    opacity: 0.9,
+    opacity: 0.92,
     depthWrite: false,
   });
   const portalShards = new THREE.InstancedMesh(VOXEL_UNIT_BOX, shardMat, shardCount);
   const dummy = new THREE.Object3D();
   const col = new THREE.Color();
-  const shardColors = [0x34d399, 0x10b981, 0xef4444, 0xfb7185, 0xa855f7, 0xf8fafc];
+  const shardColors = [0x0d0806, 0x1f120d, 0x9a3412, 0xea580c, 0xf97316, 0xfbbf24];
   for (let i = 0; i < shardCount; i++) {
     const a = (i / shardCount) * Math.PI * 2;
-    const rad = 148 + ((i * 37) % 68);
-    const zOff = ((i * 19) % 36) - 18;
-    const len = 8 + ((i * 13) % 16);
+    const rad = 350 + ((i * 43) % 115);
+    const zOff = ((i * 23) % 44) - 22;
+    const len = 14 + ((i * 17) % 26);
     dummy.position.set(Math.cos(a) * rad, Math.sin(a) * rad, zOff);
     dummy.rotation.set(0, 0, a + Math.PI * 0.5);
-    dummy.scale.set(4.5, len, 4.5);
+    dummy.scale.set(7.5, len, 7.5);
     dummy.updateMatrix();
     portalShards.setMatrixAt(i, dummy.matrix);
     col.setHex(shardColors[i % shardColors.length]);
@@ -701,36 +560,19 @@ export function createIncursionVisual(): IncursionVisualRig {
   portalGroup.add(portalShards);
   group.add(portalGroup);
 
-  const clipPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
-  const invertedWorldMat = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    roughness: 0.82,
-    metalness: 0.06,
-    emissive: new THREE.Color(0x2a0714),
-    emissiveIntensity: 0.45,
-    clippingPlanes: [clipPlane],
-    clipShadows: false,
-  });
-  const invertedWorld = new THREE.Group();
-  const islandMesh = new THREE.Mesh(getInvertedIslandGeometry(), invertedWorldMat);
-  islandMesh.castShadow = false;
-  islandMesh.receiveShadow = true;
-  invertedWorld.add(islandMesh);
-  group.add(invertedWorld);
-
   const lightningBolts: THREE.Group[] = [];
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 12; i++) {
     const boltGrp = new THREE.Group();
-    const isGreen = i % 2 === 0;
+    const pick = i % 3;
     const boltMat = new THREE.MeshBasicMaterial({
-      color: isGreen ? 0x34d399 : 0xfb7185,
+      color: pick === 0 ? 0xfbbf24 : pick === 1 ? 0xf97316 : 0xea580c,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.9,
       depthWrite: false,
     });
     for (let s = 0; s < 8; s++) {
       const seg = new THREE.Mesh(VOXEL_UNIT_BOX, boltMat);
-      seg.scale.set(2.4, 3.8, 2.4);
+      seg.scale.set(2.8, 4.4, 2.8);
       boltGrp.add(seg);
     }
     boltGrp.visible = false;
@@ -738,7 +580,7 @@ export function createIncursionVisual(): IncursionVisualRig {
     lightningBolts.push(boltGrp);
   }
 
-  const impactFlash = buildVoxelSphereInstanced(6, 12.0, [0xffffff, 0x6ee7b7, 0xfb7185, 0xdc2626], 0.0, true, 0.25);
+  const impactFlash = buildVoxelSphereInstanced(6, 14.0, [0xfff7ed, 0xfbbf24, 0xf97316, 0x9a3412], 0.0, true, 0.25);
   impactFlash.visible = false;
   group.add(impactFlash);
 
@@ -748,9 +590,6 @@ export function createIncursionVisual(): IncursionVisualRig {
     portalUniforms,
     portalRings,
     portalShards,
-    invertedWorld,
-    invertedWorldMat,
-    clipPlane,
     lightningBolts,
     impactFlash,
   };
