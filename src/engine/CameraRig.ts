@@ -18,8 +18,8 @@ export const CAMERA_PRESETS: CameraPreset[] = [
   {
     id: 'library_baobab',
     label: 'Library G',
-    pos: [-44, 20, 34],
-    target: [12, 18, 0],
+    pos: [-82, 28, -8],
+    target: [-20, 18, -46],
   },
   {
     id: 'sanh_b',

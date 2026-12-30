@@ -12,7 +12,7 @@ from typing import Any
 import bmesh
 import bpy
 import numpy as np
-from mathutils import Matrix
+from mathutils import Euler, Matrix, Vector
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 VENDOR_REPO = PROJECT_ROOT / "vendor" / "HCMUE-in-3D"
@@ -35,9 +35,9 @@ city_mod = _load_vendor_city_module()
 CAMPUS_CX = 48.0
 CAMPUS_CY = 125.0
 
-URBAN_X0 = -194.0
-URBAN_X1 = 152.0
-URBAN_Y0 = -244.0
+URBAN_X0 = -206.0
+URBAN_X1 = 170.0
+URBAN_Y0 = -254.0
 URBAN_Y1 = 252.0
 
 TERRAIN_COLLAR = 52.0
@@ -88,7 +88,7 @@ def guess_kind_id(name: str, mat_name: str) -> int:
         return MAT_KIND_ID["emissive"]
     if any(k in low for k in ("glass", "window", "rotunda")):
         return MAT_KIND_ID["glass"]
-    if any(k in low for k in ("tree", "palm", "baobab", "hedge", "shrub", "foliage", "grass", "leaf", "bougainvillea")):
+    if any(k in low for k in ("tree", "palm", "baobab", "hedge", "shrub", "foliage", "grass", "leaf", "bougainvillea", "turf")):
         return MAT_KIND_ID["foliage"]
     if any(k in low for k in ("tile", "brick", "terracotta", "clay", "breeze", "mansard", "colonial")):
         return MAT_KIND_ID["brick"]
@@ -150,19 +150,35 @@ class MaterialSampler:
                         int(max(0, min(255, round(pow(max(0.0, c[1]), 1.0 / 2.2) * 255)))),
                         int(max(0, min(255, round(pow(max(0.0, c[2]), 1.0 / 2.2) * 255)))),
                     )
-                    visited = set()
-                    stack = [link.from_node for link in bc.links]
-                    while stack:
-                        node = stack.pop()
-                        if node in visited:
-                            continue
-                        visited.add(node)
-                        if node.type == "TEX_IMAGE" and node.image is not None:
-                            tex_arr = self._load_image_rgb(node.image)
-                            break
-                        for inp in node.inputs:
-                            for l in inp.links:
-                                stack.append(l.from_node)
+                    direct_src = bc.links[0].from_node if bc.links else None
+                    if (
+                        direct_src is not None
+                        and direct_src.type == "MIX"
+                        and getattr(direct_src, "data_type", "") == "RGBA"
+                        and getattr(direct_src, "blend_type", "") == "MULTIPLY"
+                        and "A" in direct_src.inputs
+                        and not direct_src.inputs["A"].is_linked
+                    ):
+                        ca = direct_src.inputs["A"].default_value
+                        base_rgb = (
+                            int(max(0, min(255, round(pow(max(0.0, ca[0]), 1.0 / 2.2) * 255)))),
+                            int(max(0, min(255, round(pow(max(0.0, ca[1]), 1.0 / 2.2) * 255)))),
+                            int(max(0, min(255, round(pow(max(0.0, ca[2]), 1.0 / 2.2) * 255)))),
+                        )
+                    else:
+                        visited = set()
+                        stack = [link.from_node for link in bc.links]
+                        while stack:
+                            node = stack.pop()
+                            if node in visited:
+                                continue
+                            visited.add(node)
+                            if node.type == "TEX_IMAGE" and node.image is not None:
+                                tex_arr = self._load_image_rgb(node.image)
+                                break
+                            for inp in node.inputs:
+                                for l in inp.links:
+                                    stack.append(l.from_node)
 
         info = (tex_arr, base_rgb, kind_id)
         self._mat_info[ptr] = info
@@ -797,7 +813,7 @@ def build_voxel_floating_island_terrain(palette: VoxelPalette) -> list[dict[str,
 
 class StrictAdjacentBatcher(city_mod.CityBatcher):
     def __init__(self, materials: dict[str, bpy.types.Material]) -> None:
-        super().__init__(materials)
+        super().__init__(materials, trees=None)
         self.surface_buckets: dict[str, bmesh.types.BMesh] = {}
         self.group_buckets: dict[str, dict[str, bmesh.types.BMesh]] = defaultdict(dict)
         self.sign_objects: list[tuple[str, bpy.types.Object]] = []
@@ -816,8 +832,14 @@ class StrictAdjacentBatcher(city_mod.CityBatcher):
     def _gbm(self, mat_key: str, cx: float, cy: float) -> bmesh.types.BMesh:
         lx, ly = cx - CAMPUS_CX, cy - CAMPUS_CY
         if self._group == "WestAdj":
-            if lx < -75.0 and -120.0 <= ly <= -35.0:
+            if lx < -60.0 and -140.0 <= ly <= -35.0:
                 gkey = "WestAdj_Everrich"
+            elif lx < -40.0 and ly > -35.0:
+                gkey = "WestAdj_LamSon"
+            elif ly < -140.0 and lx >= 20.0:
+                gkey = "SGU_East"
+            elif lx >= 70.0 and -140.0 <= ly <= 30.0:
+                gkey = "NVC_East"
             else:
                 gkey = "WestAdj_Other"
         elif self._group == "UrbanInfill":
@@ -877,29 +899,93 @@ class StrictAdjacentBatcher(city_mod.CityBatcher):
             except ValueError:
                 pass
 
-    def add_tree(self, x: float, y: float, z0: float = 0.0, scale: float = 1.0, variant: int = 0) -> None:
+    def add_tree(self, x: float, y: float, z0: float = 0.0, scale: float = 1.0, variant: int = 0, kind: str | None = None) -> None:
         lx, ly = x - CAMPUS_CX, y - CAMPUS_CY
-        if not in_urban_box(lx, ly, 4.0):
+        if not in_urban_box(lx, ly, 3.2):
             return
-        bm_tr = self._gbm("tree_trunk", x, y)
-        bmesh.ops.create_cone(bm_tr, cap_ends=True, segments=6, radius1=0.35 * scale, radius2=0.2 * scale, depth=3.2 * scale, matrix=Matrix.Translation((lx, ly, z0 + 1.6 * scale)))
-        bm_fo = self._gbm("tree_foliage_a", x, y)
-        bmesh.ops.create_icosphere(bm_fo, subdivisions=1, radius=2.6 * scale, matrix=Matrix.Translation((lx, ly, z0 + 5.0 * scale)))
+        trunk_mat = "tree_trunk" if "tree_trunk" in self.materials else "wood_brown"
+        leaf_mat = "tree_foliage_a" if "tree_foliage_a" in self.materials else "shrub_green"
+        bm_tr = self._gbm(trunk_mat, x, y)
+        bm_fo = self._gbm(leaf_mat, x, y)
+        if kind == "palm":
+            h_tr = 5.4 * scale
+            bmesh.ops.create_cone(bm_tr, cap_ends=True, segments=6, radius1=0.28 * scale, radius2=0.16 * scale, depth=h_tr, matrix=Matrix.Translation((lx, ly, z0 + h_tr * 0.5)))
+            for ai in range(5):
+                ang = ai * (2.0 * math.pi / 5.0) + variant * 0.7
+                fx, fy = lx + math.cos(ang) * 1.15 * scale, ly + math.sin(ang) * 1.15 * scale
+                bmesh.ops.create_icosphere(bm_fo, subdivisions=1, radius=1.15 * scale, matrix=Matrix.Translation((fx, fy, z0 + h_tr + 0.5 * scale)))
+            return
+        bmesh.ops.create_cone(bm_tr, cap_ends=True, segments=6, radius1=0.34 * scale, radius2=0.20 * scale, depth=3.4 * scale, matrix=Matrix.Translation((lx, ly, z0 + 1.7 * scale)))
+        bmesh.ops.create_icosphere(bm_fo, subdivisions=1, radius=2.55 * scale, matrix=Matrix.Translation((lx, ly, z0 + 5.2 * scale)))
+        off = 1.05 * scale
+        a0 = (variant * 1.7) % (2.0 * math.pi)
+        bmesh.ops.create_icosphere(bm_fo, subdivisions=1, radius=1.85 * scale, matrix=Matrix.Translation((lx + math.cos(a0) * off, ly + math.sin(a0) * off, z0 + 4.7 * scale)))
 
-    def add_box(self, mat_key: str, cx: float, cy: float, z0: float, sx: float, sy: float, sz: float, yaw_rad: float = 0.0) -> None:
+    def add_box(
+        self,
+        mat_key: str,
+        cx: float,
+        cy: float,
+        z0: float,
+        sx: float,
+        sy: float,
+        sz: float,
+        yaw_rad: float = 0.0,
+        pitch_rad: float = 0.0,
+        roll_rad: float = 0.0,
+    ) -> None:
         if sx <= 0.01 or sy <= 0.01 or sz <= 0.01:
             return
         lx, ly = cx - CAMPUS_CX, cy - CAMPUS_CY
-        if not box_in_urban(lx, ly, sx * 0.5, sy * 0.5):
-            return
-        if mat_key in ("grass_lawn", "pool_water", "sidewalk_paver", "campus_yard") and sz <= 0.45 and z0 <= 0.2:
+        is_ground_mat = mat_key in (
+            "grass_lawn",
+            "pool_water",
+            "sidewalk_paver",
+            "campus_yard",
+            "asphalt_road",
+            "road_line_white",
+            "road_line_yellow",
+            "lamson_turf_dark",
+            "lamson_turf_light",
+            "lamson_court_blue",
+            "lamson_court_red",
+        )
+        is_flat_surface = is_ground_mat and sz <= 0.45 and z0 <= 0.25
+        if is_flat_surface and abs(yaw_rad) < 1e-4 and abs(pitch_rad) < 1e-4 and abs(roll_rad) < 1e-4:
+            bx0 = max(URBAN_X0 + 0.5, lx - sx * 0.5)
+            bx1 = min(URBAN_X1 - 0.5, lx + sx * 0.5)
+            by0 = max(URBAN_Y0 + 0.5, ly - sy * 0.5)
+            by1 = min(URBAN_Y1 - 0.5, ly + sy * 0.5)
+            if bx1 <= bx0 + 0.05 or by1 <= by0 + 0.05:
+                return
+            lx, ly = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+            sx, sy = bx1 - bx0, by1 - by0
             bm = self._sbm(mat_key)
         else:
-            bm = self._gbm(mat_key, cx, cy)
-        m = Matrix.Translation((lx, ly, z0 + sz * 0.5)) @ Matrix.Rotation(yaw_rad, 4, "Z") @ Matrix.Diagonal((sx, sy, sz, 1.0))
+            if not box_in_urban(lx, ly, sx * 0.5, sy * 0.5):
+                return
+            bm = self._sbm(mat_key) if is_flat_surface else self._gbm(mat_key, cx, cy)
+        m = (
+            Matrix.Translation((lx, ly, z0 + sz * 0.5))
+            @ Matrix.Rotation(yaw_rad, 4, "Z")
+            @ Matrix.Rotation(pitch_rad, 4, "Y")
+            @ Matrix.Rotation(roll_rad, 4, "X")
+            @ Matrix.Diagonal((sx, sy, sz, 1.0))
+        )
         bmesh.ops.create_cube(bm, size=1.0, matrix=m)
 
-    def add_cylinder(self, mat_key: str, cx: float, cy: float, z0: float, r1: float, r2: float, h: float, segs: int = 10) -> None:
+    def add_cylinder(
+        self,
+        mat_key: str,
+        cx: float,
+        cy: float,
+        z0: float,
+        r1: float,
+        r2: float,
+        h: float,
+        segs: int = 12,
+        rot_euler: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> None:
         if h <= 0.01:
             return
         lx, ly = cx - CAMPUS_CX, cy - CAMPUS_CY
@@ -907,39 +993,84 @@ class StrictAdjacentBatcher(city_mod.CityBatcher):
         if not box_in_urban(lx, ly, r, r):
             return
         bm = self._gbm(mat_key, cx, cy)
-        bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=segs, radius1=r1, radius2=r2, depth=h, matrix=Matrix.Translation((lx, ly, z0 + h * 0.5)))
+        m = Matrix.Translation((lx, ly, z0 + h * 0.5)) @ Euler(rot_euler, "XYZ").to_matrix().to_4x4()
+        bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=segs, radius1=r1, radius2=r2, depth=h, matrix=m)
 
-    def add_pyramid(self, mat_key: str, cx: float, cy: float, z0: float, sx: float, sy: float, sz: float, top_scale: float = 0.05) -> None:
+    def add_pyramid(
+        self,
+        mat_key: str,
+        cx: float,
+        cy: float,
+        z0: float,
+        sx: float,
+        sy: float,
+        sz: float,
+        top_scale: float = 0.04,
+        yaw_rad: float = 0.0,
+    ) -> None:
         lx, ly = cx - CAMPUS_CX, cy - CAMPUS_CY
         if not box_in_urban(lx, ly, sx * 0.5, sy * 0.5):
             return
         bm = self._gbm(mat_key, cx, cy)
+        rot = Matrix.Rotation(yaw_rad, 4, "Z")
+        t = Matrix.Translation((lx, ly, z0))
         hx, hy = sx * 0.5, sy * 0.5
         tx, ty = hx * top_scale, hy * top_scale
-        b0, b1, b2, b3 = bm.verts.new((lx - hx, ly - hy, z0)), bm.verts.new((lx + hx, ly - hy, z0)), bm.verts.new((lx + hx, ly + hy, z0)), bm.verts.new((lx - hx, ly + hy, z0))
-        t0, t1, t2, t3 = bm.verts.new((lx - tx, ly - ty, z0 + sz)), bm.verts.new((lx + tx, ly - ty, z0 + sz)), bm.verts.new((lx + tx, ly + ty, z0 + sz)), bm.verts.new((lx - tx, ly + ty, z0 + sz))
-        for fv in ((b0, b3, b2, b1), (t0, t1, t2, t3), (b0, b1, t1, t0), (b1, b2, t2, t1), (b2, b3, t3, t2), (b3, b0, t0, t3)):
+        b_pts = [(-hx, -hy, 0.0), (hx, -hy, 0.0), (hx, hy, 0.0), (-hx, hy, 0.0)]
+        t_pts = [(-tx, -ty, sz), (tx, -ty, sz), (tx, ty, sz), (-tx, ty, sz)]
+        vb = [bm.verts.new(t @ rot @ Vector(p)) for p in b_pts]
+        vt = [bm.verts.new(t @ rot @ Vector(p)) for p in t_pts]
+        for fv in (
+            (vb[0], vb[3], vb[2], vb[1]),
+            (vt[0], vt[1], vt[2], vt[3]),
+            (vb[0], vb[1], vt[1], vt[0]),
+            (vb[1], vb[2], vt[2], vt[1]),
+            (vb[2], vb[3], vt[3], vt[2]),
+            (vb[3], vb[0], vt[0], vt[3]),
+        ):
             try:
                 bm.faces.new(fv)
             except ValueError:
                 pass
 
-    def add_hipped_roof(self, mat_key: str, cx: float, cy: float, z0: float, sx: float, sy: float, ridge_h: float, overhang: float = 0.7, gable: bool = False) -> None:
+    def add_hipped_roof(
+        self,
+        mat_key: str,
+        cx: float,
+        cy: float,
+        z0: float,
+        sx: float,
+        sy: float,
+        ridge_h: float,
+        overhang: float = 0.65,
+        yaw_rad: float = 0.0,
+        gable: bool = False,
+    ) -> None:
         lx, ly = cx - CAMPUS_CX, cy - CAMPUS_CY
         if not box_in_urban(lx, ly, sx * 0.5 + overhang, sy * 0.5 + overhang):
             return
         bm = self._gbm(mat_key, cx, cy)
+        rot = Matrix.Rotation(yaw_rad, 4, "Z")
+        t = Matrix.Translation((lx, ly, z0))
         hx, hy = sx * 0.5 + overhang, sy * 0.5 + overhang
-        b0, b1, b2, b3 = bm.verts.new((lx - hx, ly - hy, z0)), bm.verts.new((lx + hx, ly - hy, z0)), bm.verts.new((lx + hx, ly + hy, z0)), bm.verts.new((lx - hx, ly + hy, z0))
         if sx >= sy:
-            rx = hx if gable else max(0.3, hx - hy * 0.85)
-            r0, r1 = bm.verts.new((lx - rx, ly, z0 + ridge_h)), bm.verts.new((lx + rx, ly, z0 + ridge_h))
-            faces = [(b0, b3, b2, b1), (b0, b1, r1, r0), (b2, b3, r0, r1), (b3, b0, r0), (b1, b2, r1)]
+            rx = hx if gable else max(0.25, hx - hy * 0.85)
+            ry = 0.08
         else:
-            ry = hy if gable else max(0.3, hy - hx * 0.85)
-            r0, r1 = bm.verts.new((lx, ly - ry, z0 + ridge_h)), bm.verts.new((lx, ly + ry, z0 + ridge_h))
-            faces = [(b0, b3, b2, b1), (b3, b0, r0, r1), (b1, b2, r1, r0), (b0, b1, r0), (b2, b3, r1)]
-        for fv in faces:
+            rx = 0.08
+            ry = hy if gable else max(0.25, hy - hx * 0.85)
+        b_pts = [(-hx, -hy, 0.0), (hx, -hy, 0.0), (hx, hy, 0.0), (-hx, hy, 0.0)]
+        t_pts = [(-rx, -ry, ridge_h), (rx, -ry, ridge_h), (rx, ry, ridge_h), (-rx, ry, ridge_h)]
+        vb = [bm.verts.new(t @ rot @ Vector(p)) for p in b_pts]
+        vt = [bm.verts.new(t @ rot @ Vector(p)) for p in t_pts]
+        for fv in (
+            (vb[0], vb[3], vb[2], vb[1]),
+            (vt[0], vt[1], vt[2], vt[3]),
+            (vb[0], vb[1], vt[1], vt[0]),
+            (vb[1], vb[2], vt[2], vt[1]),
+            (vb[2], vb[3], vt[3], vt[2]),
+            (vb[3], vb[0], vt[0], vt[3]),
+        ):
             try:
                 bm.faces.new(fv)
             except ValueError:
@@ -987,7 +1118,16 @@ class StrictAdjacentBatcher(city_mod.CityBatcher):
         obj = bpy.data.objects.new(name, mesh)
         collection.objects.link(obj)
         if self._group == "WestAdj":
-            gkey = "WestAdj_Everrich" if (lx < -75.0 and -120.0 <= ly <= -35.0) else "WestAdj_Other"
+            if lx < -60.0 and -140.0 <= ly <= -35.0:
+                gkey = "WestAdj_Everrich"
+            elif lx < -40.0 and ly > -35.0:
+                gkey = "WestAdj_LamSon"
+            elif ly < -140.0 and lx >= 20.0:
+                gkey = "SGU_East"
+            elif lx >= 70.0 and -140.0 <= ly <= 30.0:
+                gkey = "NVC_East"
+            else:
+                gkey = "WestAdj_Other"
         else:
             gkey = self._group
         self.sign_objects.append((gkey, obj))
@@ -1011,6 +1151,8 @@ def classify_campus_shape(obj_name: str, col_name: str) -> str:
         return "HCMUE_Gym"
     if n.startswith("LibraryG_"):
         return "HCMUE_LibraryG"
+    if n.startswith("AnnexWestD_"):
+        return "HCMUE_AnnexWestD"
     if n.startswith("HallD_"):
         return "HCMUE_HallD"
     if n.startswith(("HCMUS_Enclave", "HCMUS_Fence", "HCMUS_NuclearLab")):
@@ -1154,9 +1296,7 @@ def main() -> None:
             existing_local_bbs.append((bx0 - CAMPUS_CX, bx1 - CAMPUS_CX, by0 - CAMPUS_CY, by1 - CAMPUS_CY))
 
     empty_parcels = [
-        (-182.0, -76.0, 142.0, 240.0, 19.0, 21.0),
-        (-182.0, -98.0, -140.0, -114.0, 18.0, 18.0),
-        (56.0, 140.0, -214.0, -166.0, 18.0, 20.0),
+        (-188.0, -76.0, 154.0, 240.0, 19.0, 21.0),
     ]
     synth_count = 0
     for fx0, fx1, fy0, fy1, step_x, step_y in empty_parcels:
@@ -1190,11 +1330,88 @@ def main() -> None:
                 ly += step_y
             lx += step_x
 
-    for ax in range(-140, 200, 22):
-        batch.add_tree(float(ax), -26.5, 0.0, scale=1.15, variant=abs(ax))
-    for ay in range(-105, 365, 24):
-        batch.add_tree(194.5, float(ay), 0.0, scale=1.20, variant=abs(ay))
-    print(f"[UrbanInfill] Added {infill_count} real OSM buildings + {synth_count} Saigon shophouses inside rectangular urban box")
+    # Upgraded 3-Carriageway Divided Nguyen Van Cu Boulevard + ADV x NVC Intersection + Planted Medians & Trees
+    batch.set_group("NVC_Boulevard")
+    z_nvc_top = 0.015
+    batch.add_box("asphalt_road", 196.0, 122.5, z_nvc_top - 0.14, 29.0, 575.0, 0.14)
+    batch.add_box("asphalt_road", 48.0, -21.2, -0.14, 446.0, 5.8, 0.14)
+    batch.add_box("asphalt_road", 232.0, -14.1, z_nvc_top - 0.14, 88.0, 20.0, 0.14)
+
+    for sy0, sy1 in [(-125.0, -24.5), (0.0, 140.5), (254.0, 372.0)]:
+        batch.add_box("sidewalk_paver", 179.8, 0.5 * (sy0 + sy1), -0.06, 3.6, sy1 - sy0, 0.15)
+        yc, ci = sy0, 0
+        while yc < sy1 - 0.4:
+            batch.add_box("curb_red" if ci % 2 == 0 else "trim_white", 181.6, yc + 0.75, 0.0, 0.28, 1.46, 0.15)
+            yc += 1.5
+            ci += 1
+    for sy0, sy1 in [(-125.0, -24.5), (-3.5, 372.0)]:
+        batch.add_box("sidewalk_paver", 212.5, 0.5 * (sy0 + sy1), -0.06, 4.2, sy1 - sy0, 0.15)
+        yc, ci = sy0, 0
+        while yc < sy1 - 0.4:
+            batch.add_box("curb_red" if ci % 2 == 0 else "trim_white", 210.4, yc + 0.75, 0.0, 0.28, 1.46, 0.15)
+            yc += 1.5
+            ci += 1
+
+    for my0, my1 in [(-124.0, -28.0), (2.0, 175.0), (197.0, 313.0), (334.0, 370.0)]:
+        mlen, mcy = my1 - my0, 0.5 * (my0 + my1)
+        for mx in (187.6, 204.4):
+            batch.add_box("median_curb", mx, mcy, 0.01, 2.35, mlen, 0.22)
+            batch.add_box("shrub_green", mx, mcy, 0.22, 1.65, max(1.0, mlen - 2.4), 0.36)
+            batch.add_box("curb_red", mx, my0 + 0.55, 0.02, 2.38, 1.1, 0.24)
+            batch.add_box("curb_red", mx, my1 - 0.55, 0.02, 2.38, 1.1, 0.24)
+            ty = my0 + 7.5
+            while ty <= my1 - 6.5:
+                if not (283.0 <= ty <= 298.0):
+                    batch.add_tree(mx, ty, 0.22, scale=1.08, variant=int(abs(ty + mx)))
+                ty += 19.0
+            ly_lamp = my0 + 16.0
+            while ly_lamp <= my1 - 10.0:
+                if not (283.0 <= ly_lamp <= 298.0):
+                    batch.add_streetlamp(mx, ly_lamp, 0.22, arm_yaw_rad=0.0 if mx < 196.0 else math.pi)
+                ly_lamp += 34.0
+
+    for tx_sig, ty_sig, yaw_sig in [
+        (187.6, -27.2, 0.0), (204.4, 2.8, math.pi),
+        (180.5, -2.5, -math.pi * 0.5), (211.5, -25.2, math.pi * 0.5),
+    ]:
+        batch.add_cylinder("iron_dark", tx_sig, ty_sig, 0.0, 0.14, 0.11, 5.8, segs=8)
+        batch.add_box("iron_dark", tx_sig + math.cos(yaw_sig) * 2.2, ty_sig + math.sin(yaw_sig) * 2.2, 5.5, 4.4, 0.18, 0.18, yaw_rad=yaw_sig)
+
+    z_line = z_nvc_top + 0.012
+    for dy_dash in range(-122, 370, 8):
+        in_xwalk = (-28 <= dy_dash <= 2) or (181 <= dy_dash <= 192) or (318 <= dy_dash <= 330)
+        if not in_xwalk:
+            batch.add_box("road_line_white", 192.4, float(dy_dash), z_line, 0.18, 3.6, 0.02)
+            batch.add_box("road_line_white", 199.6, float(dy_dash), z_line, 0.18, 3.6, 0.02)
+            batch.add_box("road_line_white", 184.0, float(dy_dash), z_line, 0.14, 2.8, 0.02)
+            batch.add_box("road_line_white", 208.0, float(dy_dash), z_line, 0.14, 2.8, 0.02)
+    for y0_seg, y1_seg in [(-122.0, -28.0), (2.0, 180.0), (193.0, 317.0), (330.0, 370.0)]:
+        cy_s, slen = 0.5 * (y0_seg + y1_seg), y1_seg - y0_seg
+        batch.add_box("road_line_yellow", 195.8, cy_s, z_line, 0.14, slen, 0.02)
+        batch.add_box("road_line_yellow", 196.2, cy_s, z_line, 0.14, slen, 0.02)
+    for y_cross in (-26.0, -1.5, 186.5, 323.5):
+        for k in range(-9, 10):
+            batch.add_box("road_line_white", 196.0 + k * 1.35, y_cross, z_line, 0.55, 4.4, 0.02)
+    for x_cross in (179.5, 212.5):
+        for k in range(-6, 7):
+            batch.add_box("road_line_white", x_cross, -14.1 + k * 1.35, z_line, 4.2, 0.55, 0.02)
+
+    for ax in range(-105, 170, 22):
+        if 14 <= ax <= 42:
+            continue
+        batch.add_tree(float(ax), -26.2, 0.0, scale=1.05, variant=abs(ax))
+        batch.add_streetlamp(float(ax) + 8.0, -25.2, 0.06, arm_yaw_rad=math.pi * 0.5)
+    for ay in range(145, 370, 24):
+        if (174 <= ay <= 200) or (308 <= ay <= 338) or (283 <= ay <= 298):
+            continue
+        batch.add_tree(179.8, float(ay), 0.0, scale=1.08, variant=abs(ay))
+        batch.add_streetlamp(180.8, float(ay) + 10.0, 0.06, arm_yaw_rad=0.0)
+    for ay in range(-122, 370, 26):
+        if (-29 <= ay <= 2) or (283 <= ay <= 298):
+            continue
+        batch.add_tree(212.5, float(ay), 0.0, scale=1.08, variant=abs(ay) + 1)
+
+    print(f"[UrbanInfill] Added {infill_count} real OSM buildings + {synth_count} Saigon shophouses + full 3-carriageway NVC Boulevard")
 
     for w in ways.values():
         hw = w.get("tags", {}).get("highway")
