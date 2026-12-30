@@ -15,7 +15,7 @@ const ACTION_TOOLS: ToolDef[] = [
   { id: 'meteor', key: '2', icon: './ui/icon_meteor.png', label: 'Meteor' },
   { id: 'tornado', key: '3', icon: './ui/icon_tornado.png', label: 'Tornado' },
   { id: 'purple', key: '4', icon: './ui/icon_purple.png', label: 'Purple' },
-  { id: 'laserc4', key: '5', icon: './ui/icon_laser.png', label: 'Laser' },
+  { id: 'laser', key: '5', icon: './ui/icon_laser.png', label: 'Laser' },
   { id: 'incursion', key: '6', icon: './ui/icon_incursion.png', label: 'Incursion' },
 ];
 
@@ -33,7 +33,6 @@ export class SandboxHUD {
 
   private activeTool: ToolId = 'hand';
   private settingsOpen = false;
-  private c4Count = 0;
   private tornadoCount = 0;
   private incursionState: IncursionState = 'idle';
 
@@ -191,11 +190,6 @@ export class SandboxHUD {
     });
   }
 
-  public setC4Count(count: number): void {
-    this.c4Count = count;
-    if (this.activeTool === 'laserc4') this.renderSubpanel();
-  }
-
   public setTornadoCount(count: number): void {
     this.tornadoCount = count;
     if (this.activeTool === 'tornado') this.renderSubpanel();
@@ -223,7 +217,6 @@ export class SandboxHUD {
   }
 
   private resetIsland(): void {
-    this.c4Count = 0;
     this.tornadoCount = 0;
     this.incursionState = 'idle';
     this.app.resetIsland();
@@ -305,36 +298,6 @@ export class SandboxHUD {
           this.app.tools.setPurpleMaxMode(btn.dataset.pmode === '200');
           this.renderSubpanel();
         });
-      });
-      return;
-    }
-
-    if (this.activeTool === 'laserc4') {
-      this.subBarEl.classList.remove('hidden');
-      const sub = this.app.tools.getLaserSubMode();
-      this.subBarEl.innerHTML = `
-        <button class="px-btn ${sub === 'laser' ? 'active' : ''}" data-lmode="laser">
-          <img class="px-icon px-icon-16" src="./ui/icon_laser.png" alt="Beam" />Beam
-        </button>
-        <button class="px-btn ${sub === 'c4' ? 'active' : ''}" data-lmode="c4">
-          <img class="px-icon px-icon-16" src="./ui/icon_c4.png" alt="C4" />C4 ${this.c4Count > 0 ? `(${this.c4Count})` : ''}
-        </button>
-        ${
-          this.c4Count > 0
-            ? `<button class="px-btn danger" id="btn-detonate-c4">
-                 <img class="px-icon px-icon-16" src="./ui/icon_detonate.png" alt="Detonate" />Detonate
-               </button>`
-            : ''
-        }
-      `;
-      this.subBarEl.querySelectorAll<HTMLButtonElement>('[data-lmode]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          this.app.setLaserSubMode(btn.dataset.lmode as 'laser' | 'c4');
-          this.renderSubpanel();
-        });
-      });
-      this.subBarEl.querySelector('#btn-detonate-c4')?.addEventListener('click', () => {
-        this.app.tools.detonateAllC4();
       });
       return;
     }

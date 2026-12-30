@@ -65,7 +65,7 @@
 | **`2`** | **Meteor** | Call targeted fiery meteor impacts or unleash **Shower ×12** across the island. |
 | **`3`** | **Tornado** | Spawn wandering voxel-tearing vortices that rip chunks and debris skyward. |
 | **`4`** | **Purple** | Cast voxelized **Hollow Purple** (`100%` or `200%` mode) to erase everything along its path. |
-| **`5`** | **Laser & C4** | Slice buildings in half with a piercing orbital beam, or plant remote **C4** charges and detonate them simultaneously. |
+| **`5`** | **Orbital Laser** | Hold and drag a piercing sci-fi cyan orbital beam to slice cleanly through voxel structures. |
 | **`6`** | **Incursion** | Trigger a full-scale multiversal **Incursion** — overhead portal, descending inverted island, subtle anti-gravity, and total zero-G annihilation. |
 
 ### Camera, Time & Environment

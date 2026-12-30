@@ -697,19 +697,3 @@ export function createIncursionVisual(): IncursionVisualRig {
   };
 }
 
-export function createC4Mesh(): THREE.Group {
-  const group = new THREE.Group();
-  const pack = new THREE.Mesh(
-    new THREE.BoxGeometry(1.8, 0.7, 1.2),
-    new THREE.MeshStandardMaterial({ color: 0x3b4432, roughness: 0.8 })
-  );
-  group.add(pack);
-  const led = new THREE.Mesh(
-    new THREE.SphereGeometry(0.32, 10, 8),
-    new THREE.MeshBasicMaterial({ color: new THREE.Color(3.5, 0.15, 0.15), toneMapped: false })
-  );
-  led.position.set(0, 0.45, 0);
-  led.name = 'c4_led';
-  group.add(led);
-  return group;
-}

@@ -12,3 +12,4 @@ vendor/HCMUE-in-3D/
 __pycache__/
 *.pyc
 trailer/
+gameplay_ad/

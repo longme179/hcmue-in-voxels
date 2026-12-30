@@ -3,7 +3,6 @@ import type { CameraRig } from '../engine/CameraRig';
 import type { ProjectileKind, ToolId } from '../types';
 import type { VoxelWorld } from '../voxel/VoxelWorld';
 import {
-  createC4Mesh,
   createHollowPurpleVisual,
   createIncursionVisual,
   createMeteorMesh,
@@ -37,13 +36,6 @@ interface ActiveHollowPurple {
   fused: boolean;
 }
 
-interface PlacedC4 {
-  mesh: THREE.Group;
-  localOffset: THREE.Vector3;
-  worldPos: THREE.Vector3;
-  age: number;
-}
-
 export type IncursionState = 'idle' | 'active' | 'crashed';
 
 interface ActiveIncursion {
@@ -62,7 +54,6 @@ interface ActiveIncursion {
 }
 
 export interface ToolStateCallbacks {
-  onC4CountChange?: (count: number) => void;
   onActiveTornadoCountChange?: (count: number) => void;
   onIncursionStateChange?: (state: IncursionState) => void;
   onIncursionIntensity?: (intensity: number) => void;
@@ -95,7 +86,6 @@ export class ToolManager {
 
   private activeTool: ToolId = 'hand';
   private projectileKind: ProjectileKind = 'breacher';
-  private laserSubMode: 'laser' | 'c4' = 'laser';
   private purpleMaxMode = false;
 
   private raycaster = new THREE.Raycaster();
@@ -113,9 +103,6 @@ export class ToolManager {
   private laserMesh: THREE.Group;
   private laserHitPos = new THREE.Vector3();
   private laserPulseTimer = 0;
-
-  private c4List: PlacedC4[] = [];
-  private c4DetonateQueue: { pos: THREE.Vector3; delay: number }[] = [];
 
   private showerRemaining = 0;
   private showerCooldown = 0;
@@ -169,7 +156,7 @@ export class ToolManager {
 
       if (this.activeTool === 'hand') {
         return;
-      } else if (this.activeTool === 'laserc4' && this.laserSubMode === 'laser') {
+      } else if (this.activeTool === 'laser') {
         this.startLaser();
       } else if (this.activeTool === 'tornado' && this.tornadoes.length > 0 && e.shiftKey) {
         this.tornadoSteering = true;
@@ -223,17 +210,8 @@ export class ToolManager {
         this.spawnTornadoAtCursor();
       } else if (this.activeTool === 'purple') {
         this.fireHollowPurpleAtCursor();
-      } else if (this.activeTool === 'laserc4' && this.laserSubMode === 'c4') {
-        this.placeC4AtCursor();
       } else if (this.activeTool === 'incursion') {
         this.triggerIncursionAtCursor();
-      }
-    });
-
-    window.addEventListener('keydown', (e) => {
-      if (e.target instanceof HTMLInputElement) return;
-      if ((e.code === 'KeyG' || e.code === 'Enter') && this.c4List.length > 0) {
-        this.detonateAllC4();
       }
     });
   }
@@ -289,9 +267,9 @@ export class ToolManager {
     } else if (this.activeTool === 'purple') {
       mat.color.setHex(0xc084fc);
       this.reticle.scale.setScalar(this.purpleMaxMode ? 4.4 : 3.2);
-    } else if (this.activeTool === 'laserc4') {
-      mat.color.setHex(this.laserSubMode === 'laser' ? 0x22d3ee : 0xef4444);
-      this.reticle.scale.setScalar(this.laserSubMode === 'laser' ? 1.5 : 0.85);
+    } else if (this.activeTool === 'laser') {
+      mat.color.setHex(0x22d3ee);
+      this.reticle.scale.setScalar(1.5);
     } else if (this.activeTool === 'incursion') {
       mat.color.setHex(0xf97316);
       this.reticle.scale.setScalar(5.5);
@@ -482,27 +460,6 @@ export class ToolManager {
     if (!hit) return;
     this.laserHitPos.lerp(hit.point, 0.42);
     this.laserMesh.position.copy(this.laserHitPos);
-  }
-
-  private placeC4AtCursor(): void {
-    const hit = this.raycastSurface();
-    if (!hit) return;
-    const mesh = createC4Mesh();
-    mesh.position.copy(hit.point).addScaledVector(hit.normal, 0.35);
-    this.scene.add(mesh);
-    const localOffset = this.voxelWorld.islandRoot.worldToLocal(mesh.position.clone());
-    this.c4List.push({ mesh, localOffset, worldPos: mesh.position.clone(), age: 0 });
-    this.callbacks.onC4CountChange?.(this.c4List.length);
-  }
-
-  public detonateAllC4(): void {
-    if (this.c4List.length === 0) return;
-    this.c4List.forEach((c4, idx) => {
-      this.c4DetonateQueue.push({ pos: c4.worldPos.clone(), delay: idx * 0.085 });
-      this.scene.remove(c4.mesh);
-    });
-    this.c4List = [];
-    this.callbacks.onC4CountChange?.(0);
   }
 
   private stepHollowPurpleConvergence(hp: ActiveHollowPurple, simDt: number, realDt: number): void {
@@ -869,30 +826,6 @@ export class ToolManager {
         this.carvePiercingLaserBeam(this.laserHitPos);
       }
     }
-
-    for (const c4 of this.c4List) {
-      c4.age += realDt;
-      c4.worldPos.copy(this.voxelWorld.islandRoot.localToWorld(c4.localOffset.clone()));
-      c4.mesh.position.copy(c4.worldPos);
-      const led = c4.mesh.getObjectByName('c4_led');
-      if (led) led.visible = Math.floor(c4.age * 5) % 2 === 0;
-    }
-
-    if (simDt > 0 && this.c4DetonateQueue.length > 0) {
-      for (let i = this.c4DetonateQueue.length - 1; i >= 0; i--) {
-        const item = this.c4DetonateQueue[i];
-        item.delay -= simDt;
-        if (item.delay <= 0) {
-          this.voxelWorld.carveSphere(item.pos, 8.2, 32, {
-            fireVfx: true,
-            scorch: true,
-            shockColor: 0xff5533,
-            maxDebrisSpawn: 130,
-          });
-          this.c4DetonateQueue.splice(i, 1);
-        }
-      }
-    }
   }
 
   public setActiveTool(tool: ToolId): void {
@@ -919,24 +852,12 @@ export class ToolManager {
     return this.projectileKind;
   }
 
-  public setLaserSubMode(mode: 'laser' | 'c4'): void {
-    this.laserSubMode = mode;
-  }
-
-  public getLaserSubMode(): 'laser' | 'c4' {
-    return this.laserSubMode;
-  }
-
   public reset(): void {
     this.clearTornadoes();
     this.abortIncursion();
     this.callbacks.onPortalLightIntensity?.(0);
     for (const hp of this.hollowPurples) this.scene.remove(hp.rig.group);
     this.hollowPurples = [];
-    for (const c4 of this.c4List) this.scene.remove(c4.mesh);
-    this.c4List = [];
-    this.c4DetonateQueue = [];
-    this.callbacks.onC4CountChange?.(0);
     this.showerRemaining = 0;
     this.laserActive = false;
     this.laserMesh.visible = false;

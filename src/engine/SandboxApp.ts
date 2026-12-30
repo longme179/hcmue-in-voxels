@@ -256,10 +256,6 @@ export class SandboxApp {
     this.tools.setProjectileKind(kind);
   }
 
-  public setLaserSubMode(mode: 'laser' | 'c4'): void {
-    this.tools.setLaserSubMode(mode);
-  }
-
   public setTimeScale(scale: TimeScale): void {
     this.timeScale = scale;
   }
