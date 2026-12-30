@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { ClippingGroup, type WebGPURenderer } from 'three/webgpu';
 import RAPIER from '@dimforge/rapier3d-compat';
 import type { LoadProgress } from '../types';
 import { extractDisconnectedVoxelIslands, markChunkAndSeamNeighbors, splitDynamicVoxelGrid } from './VoxelConnectivity';
@@ -264,6 +265,7 @@ export class VoxelWorld {
   private sharedVoxelMat: THREE.MeshStandardMaterial;
   private mirrorVoxelMat: THREE.MeshStandardMaterial;
   private mirrorClipPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), 420);
+  private mirrorClipGroup = new ClippingGroup();
   private mirrorActive = false;
   private mirrorSettled = false;
   private mirrorClipActive = false;
@@ -313,8 +315,13 @@ export class VoxelWorld {
 
     this.islandRoot.add(this.staticVoxelsRoot);
     this.mirrorIslandRoot.add(this.mirrorVoxelsRoot);
+    this.mirrorClipGroup.name = 'MirrorClippingGroup';
+    this.mirrorClipGroup.clippingPlanes = [this.mirrorClipPlane];
+    this.mirrorClipGroup.clipShadows = true;
+    this.mirrorClipGroup.enabled = false;
+    this.mirrorClipGroup.add(this.mirrorIslandRoot);
     scene.add(this.islandRoot);
-    scene.add(this.mirrorIslandRoot);
+    scene.add(this.mirrorClipGroup);
     scene.add(this.dynamicBodiesRoot);
 
     this.debris = new VoxelDebrisPool(scene, this.islandRoot);
@@ -327,9 +334,11 @@ export class VoxelWorld {
       vertexColors: true,
       roughness: 0.85,
       metalness: 0.04,
-      clippingPlanes: [this.mirrorClipPlane],
-      clipShadows: true,
     });
+  }
+
+  public initRenderer(renderer: WebGPURenderer): void {
+    this.debris.initRenderer(renderer);
   }
 
   public async loadAndInit(
@@ -831,9 +840,7 @@ export class VoxelWorld {
     this.mirrorClipY = portalY;
     this.mirrorClipPlane.set(new THREE.Vector3(0, -1, 0), portalY);
     this.mirrorClipActive = true;
-    this.mirrorVoxelMat.clippingPlanes = [this.mirrorClipPlane];
-    this.mirrorVoxelMat.clipShadows = true;
-    this.mirrorVoxelMat.needsUpdate = true;
+    this.mirrorClipGroup.enabled = true;
 
     this.mirrorSpatialCells = Array.from({ length: this.gridW * this.gridH }, () => []);
     this.mirrorIslandBody = this.world.createRigidBody(
@@ -948,9 +955,7 @@ export class VoxelWorld {
 
     if (this.mirrorClipActive !== clipActive) {
       this.mirrorClipActive = clipActive;
-      this.mirrorVoxelMat.clippingPlanes = clipActive ? [this.mirrorClipPlane] : [];
-      this.mirrorVoxelMat.clipShadows = clipActive;
-      this.mirrorVoxelMat.needsUpdate = true;
+      this.mirrorClipGroup.enabled = clipActive;
     }
   }
 
@@ -994,6 +999,7 @@ export class VoxelWorld {
     this.mirrorActive = false;
     this.mirrorSettled = false;
     this.mirrorClipActive = false;
+    this.mirrorClipGroup.enabled = false;
     this.mirrorIslandRoot.visible = false;
   }
 

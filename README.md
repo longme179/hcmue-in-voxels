@@ -5,7 +5,7 @@
 **A 6.77M-voxel floating island destruction sandbox of Ho Chi Minh City University of Education (280 An Dương Vương, District 5) — built for the browser with Three.js, TypeScript, and Rapier3D WASM.**
 
 [![Play Live](https://img.shields.io/badge/PLAY_LIVE-hcmue--in--voxels.vercel.app-f97316?style=for-the-badge&logo=vercel&logoColor=white)](https://hcmue-in-voxels.vercel.app)
-[![Three.js](https://img.shields.io/badge/Three.js-r172-000000?style=for-the-badge&logo=threedotjs&logoColor=white)](https://threejs.org/)
+[![WebGPU](https://img.shields.io/badge/WebGPU_+_WebGL2-Three.js_r188-6d28d9?style=for-the-badge&logo=threedotjs&logoColor=white)](https://threejs.org/)
 [![Rapier3D](https://img.shields.io/badge/Rapier3D-WASM_Physics-e11d48?style=for-the-badge&logo=webassembly&logoColor=white)](https://rapier.rs/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178c6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 
@@ -80,13 +80,14 @@
 
 ## Under the Hood
 
+- **WebGPU + TSL Cinema Pipeline (Auto WebGL2 Fallback)**: Powered by Three.js r188 `WebGPURenderer` + `RenderPipeline` with **AgX Tone Mapping**, HDR **TSL Mipmap Bloom**, **GTAO Ambient Occlusion** (High preset), **Volumetric Portal God-Rays**, and pure TSL sky/portal shaders — automatically falling back to WebGL2 on unsupported browsers.
+- **32,768-Voxel WebGPU Compute Debris**: On WebGPU browsers, `VoxelDebrisPool.ts` simulates up to **32,768** debris voxels and glowing HDR sparks directly on the GPU via WGSL Compute Shaders (gravity, island deck bounce, blast waves, tornado swirl, reverse gravity, and zero-G drift), seamlessly falling back to CPU instancing with 5-to-1 clumping on WebGL2.
 - **6,775,132 Solid Voxels in a 7.5 MB Binary**: Run-length encoded (`public/assets/hcmue_voxels.bin` + `voxel_manifest.json`) across **214 voxel shapes**:
   - `0.38 m` campus buildings (HCMUE Blocks A, B, C, H, I, J, K, Hall D, Library G, Gym, Thực Hành High School, Front Gate, trees & fixtures)
   - `0.54 m` neighboring District 5 blocks (SGU, HCMUS, Lê Hồng Phong, Everrich, surrounding shophouses)
   - `0.66 m` unified urban ground & `2.0 m` sculpted grassy floating island crust + voxel clouds below
 - **Greedy Meshing & Dirty Sub-Chunks**: Each carved region remeshes only affected sub-chunks via `VoxelGreedyMesher.ts` and updates Rapier3D compound colliders incrementally.
 - **Real-Time Structural Connectivity**: `VoxelConnectivity.ts` runs 6-neighbor BFS flood-fill after impacts so severed towers and roof overhangs detach as dynamic rigid bodies with voxel-to-voxel collisions.
-- **Debris Clumping for Smooth FPS**: `VoxelDebrisPool.ts` renders thousands of instanced debris voxels and automatically clumps 5 closely resting voxels into 1 to sustain smooth frame rates during massive collapses.
 - **Hand-Crafted Pixel-Art HUD**: Custom 9-slice panels and icons authored via Pixelorama (`pipeline/draw_pixel_ui.mjs`).
 
 ---

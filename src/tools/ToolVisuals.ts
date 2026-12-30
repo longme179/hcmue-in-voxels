@@ -1,4 +1,34 @@
 import * as THREE from 'three';
+import { MeshBasicNodeMaterial, type UniformNode } from 'three/webgpu';
+import {
+  Fn,
+  If,
+  Discard,
+  uniform,
+  uv,
+  vec2,
+  vec3,
+  vec4,
+  float,
+  length,
+  atan,
+  sin,
+  cos,
+  abs,
+  floor,
+  fract,
+  dot,
+  step,
+  smoothstep,
+  mix,
+  clamp,
+  positionWorld,
+  normalWorld,
+  cameraPosition,
+  normalize,
+  pow,
+  max,
+} from 'three/tsl';
 import type { ProjectileKind } from '../types';
 
 export function createProjectileMesh(kind: ProjectileKind): {
@@ -13,7 +43,7 @@ export function createProjectileMesh(kind: ProjectileKind): {
     const group = new THREE.Group();
     const core = new THREE.Mesh(
       new THREE.SphereGeometry(1.75, 16, 12),
-      new THREE.MeshBasicMaterial({ color: new THREE.Color(2.6, 1.35, 0.3) })
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(2.6, 1.35, 0.3), toneMapped: false })
     );
     group.add(core);
     const shell = new THREE.Mesh(
@@ -133,6 +163,7 @@ export function createMeteorMesh(radius: number): THREE.Group {
     transparent: true,
     opacity: 0.52,
     depthWrite: false,
+    toneMapped: false,
   });
   group.add(new THREE.Mesh(new THREE.SphereGeometry(radius * 1.45, 16, 12), auraMat));
   return group;
@@ -184,7 +215,8 @@ function buildVoxelSphereInstanced(
   colors: number[],
   opacity: number,
   shellOnly: boolean,
-  jitterSkip = 0
+  jitterSkip = 0,
+  hdrBoost = 1.0
 ): THREE.InstancedMesh {
   const coords: [number, number, number][] = [];
   const rSq = radiusVox * radiusVox;
@@ -209,6 +241,7 @@ function buildVoxelSphereInstanced(
     transparent: opacity < 0.99,
     opacity,
     depthWrite: opacity >= 0.99,
+    toneMapped: hdrBoost <= 1.01,
   });
   const mesh = new THREE.InstancedMesh(VOXEL_UNIT_BOX, mat, Math.max(1, coords.length));
   const dummy = new THREE.Object3D();
@@ -220,6 +253,7 @@ function buildVoxelSphereInstanced(
     dummy.updateMatrix();
     mesh.setMatrixAt(i, dummy.matrix);
     col.setHex(colors[(Math.abs(cx * 3 + cy * 5 + cz * 7)) % colors.length]);
+    if (hdrBoost > 1.01) col.multiplyScalar(hdrBoost);
     mesh.setColorAt(i, col);
   }
   mesh.instanceMatrix.needsUpdate = true;
@@ -231,7 +265,8 @@ function buildVoxelRingInstanced(
   radiusVox: number,
   cellSize: number,
   colors: number[],
-  opacity: number
+  opacity: number,
+  hdrBoost = 1.0
 ): THREE.InstancedMesh {
   const seen = new Set<string>();
   const coords: [number, number, number][] = [];
@@ -252,6 +287,7 @@ function buildVoxelRingInstanced(
     transparent: true,
     opacity,
     depthWrite: false,
+    toneMapped: hdrBoost <= 1.01,
   });
   const mesh = new THREE.InstancedMesh(VOXEL_UNIT_BOX, mat, Math.max(1, coords.length));
   const dummy = new THREE.Object3D();
@@ -263,6 +299,7 @@ function buildVoxelRingInstanced(
     dummy.updateMatrix();
     mesh.setMatrixAt(i, dummy.matrix);
     col.setHex(colors[i % colors.length]);
+    if (hdrBoost > 1.01) col.multiplyScalar(hdrBoost);
     mesh.setColorAt(i, col);
   }
   mesh.instanceMatrix.needsUpdate = true;
@@ -276,17 +313,17 @@ export function createHollowPurpleVisual(scale = 1.0): HollowPurpleVisualRig {
   const voxCell = 1.35 * scale;
 
   const blueOrb = new THREE.Group();
-  blueOrb.add(buildVoxelSphereInstanced(2, voxCell * 0.9, [0xe0f2fe, 0xbae6fd], 1.0, false));
-  blueOrb.add(buildVoxelSphereInstanced(3, voxCell * 1.05, [0x0ea5e9, 0x0284c7, 0x38bdf8], 0.65, true, 0.22));
-  const blueRing = buildVoxelRingInstanced(5, voxCell * 0.85, [0x38bdf8, 0x7dd3fc], 0.88);
+  blueOrb.add(buildVoxelSphereInstanced(2, voxCell * 0.9, [0xe0f2fe, 0xbae6fd], 1.0, false, 0, 2.4));
+  blueOrb.add(buildVoxelSphereInstanced(3, voxCell * 1.05, [0x0ea5e9, 0x0284c7, 0x38bdf8], 0.65, true, 0.22, 1.45));
+  const blueRing = buildVoxelRingInstanced(5, voxCell * 0.85, [0x38bdf8, 0x7dd3fc], 0.88, 1.8);
   blueRing.rotation.x = Math.PI / 5;
   blueOrb.add(blueRing);
   group.add(blueOrb);
 
   const redOrb = new THREE.Group();
-  redOrb.add(buildVoxelSphereInstanced(2, voxCell * 0.9, [0xffe4e6, 0xfecdd3], 1.0, false));
-  redOrb.add(buildVoxelSphereInstanced(3, voxCell * 1.05, [0xe11d48, 0xdc2626, 0xfb7185], 0.65, true, 0.22));
-  const redRing = buildVoxelRingInstanced(5, voxCell * 0.85, [0xfb7185, 0xfda4af], 0.88);
+  redOrb.add(buildVoxelSphereInstanced(2, voxCell * 0.9, [0xffe4e6, 0xfecdd3], 1.0, false, 0, 2.4));
+  redOrb.add(buildVoxelSphereInstanced(3, voxCell * 1.05, [0xe11d48, 0xdc2626, 0xfb7185], 0.65, true, 0.22, 1.45));
+  const redRing = buildVoxelRingInstanced(5, voxCell * 0.85, [0xfb7185, 0xfda4af], 0.88, 1.8);
   redRing.rotation.x = -Math.PI / 5;
   redOrb.add(redRing);
   group.add(redOrb);
@@ -294,23 +331,23 @@ export function createHollowPurpleVisual(scale = 1.0): HollowPurpleVisualRig {
   const purpleGroup = new THREE.Group();
   purpleGroup.visible = false;
 
-  const purpleCore = buildVoxelSphereInstanced(3, voxCell * 1.15, [0xffffff, 0xfaf5ff, 0xf5d0fe], 1.0, false);
+  const purpleCore = buildVoxelSphereInstanced(3, voxCell * 1.15, [0xffffff, 0xfaf5ff, 0xf5d0fe], 1.0, false, 0, 2.8);
   purpleGroup.add(purpleCore);
 
-  const purpleInnerShell = buildVoxelSphereInstanced(5, voxCell * 1.2, [0xd946ef, 0xc084fc, 0xe879f9], 0.72, true, 0.26);
+  const purpleInnerShell = buildVoxelSphereInstanced(5, voxCell * 1.2, [0xd946ef, 0xc084fc, 0xe879f9], 0.72, true, 0.26, 1.65);
   purpleGroup.add(purpleInnerShell);
 
-  const purpleOuterShell = buildVoxelSphereInstanced(7, voxCell * 1.32, [0x7c3aed, 0x6d28d9, 0x9333ea], 0.42, true, 0.56);
+  const purpleOuterShell = buildVoxelSphereInstanced(7, voxCell * 1.32, [0x7c3aed, 0x6d28d9, 0x9333ea], 0.42, true, 0.56, 1.25);
   purpleGroup.add(purpleOuterShell);
 
   const rings: THREE.InstancedMesh[] = [];
   const ringSpecs = [
-    { rv: 8, cs: voxCell * 1.15, cols: [0xf5d0fe, 0xe879f9], op: 0.86, rx: 0.45, ry: 0.3 },
-    { rv: 10, cs: voxCell * 1.15, cols: [0xc084fc, 0xa855f7], op: 0.74, rx: -0.75, ry: -0.9 },
-    { rv: 12, cs: voxCell * 1.1, cols: [0x7c3aed, 0x9333ea], op: 0.6, rx: 1.05, ry: 1.4 },
+    { rv: 8, cs: voxCell * 1.15, cols: [0xf5d0fe, 0xe879f9], op: 0.86, rx: 0.45, ry: 0.3, hdr: 1.9 },
+    { rv: 10, cs: voxCell * 1.15, cols: [0xc084fc, 0xa855f7], op: 0.74, rx: -0.75, ry: -0.9, hdr: 1.5 },
+    { rv: 12, cs: voxCell * 1.1, cols: [0x7c3aed, 0x9333ea], op: 0.6, rx: 1.05, ry: 1.4, hdr: 1.25 },
   ];
   for (const rs of ringSpecs) {
-    const ring = buildVoxelRingInstanced(rs.rv, rs.cs, rs.cols, rs.op);
+    const ring = buildVoxelRingInstanced(rs.rv, rs.cs, rs.cols, rs.op, rs.hdr);
     ring.rotation.set(rs.rx, rs.ry, 0);
     purpleGroup.add(ring);
     rings.push(ring);
@@ -320,10 +357,11 @@ export function createHollowPurpleVisual(scale = 1.0): HollowPurpleVisualRig {
   for (let i = 0; i < 6; i++) {
     const boltGrp = new THREE.Group();
     const boltMat = new THREE.MeshBasicMaterial({
-      color: i % 2 === 0 ? 0xf5d0fe : 0xc084fc,
+      color: new THREE.Color(2.4, 0.95, 2.8),
       transparent: true,
       opacity: 0.92,
       depthWrite: false,
+      toneMapped: false,
     });
     for (let s = 0; s < 6; s++) {
       const seg = new THREE.Mesh(VOXEL_UNIT_BOX, boltMat);
@@ -337,7 +375,7 @@ export function createHollowPurpleVisual(scale = 1.0): HollowPurpleVisualRig {
 
   group.add(purpleGroup);
 
-  const flashMesh = buildVoxelSphereInstanced(5, voxCell * 1.5, [0xffffff, 0xf5d0fe, 0xd946ef], 0.0, true, 0.35);
+  const flashMesh = buildVoxelSphereInstanced(5, voxCell * 1.5, [0xffffff, 0xf5d0fe, 0xd946ef], 0.0, true, 0.35, 2.6);
   flashMesh.visible = false;
   group.add(flashMesh);
 
@@ -368,6 +406,7 @@ export function createOrbitalLaserVisual(): THREE.Group {
       opacity: 0.95,
       depthWrite: false,
       side: THREE.DoubleSide,
+      toneMapped: false,
     })
   );
   core.position.y = beamHeight * 0.5;
@@ -381,6 +420,7 @@ export function createOrbitalLaserVisual(): THREE.Group {
       opacity: 0.38,
       depthWrite: false,
       side: THREE.DoubleSide,
+      toneMapped: false,
     })
   );
   outer.position.y = beamHeight * 0.5;
@@ -393,6 +433,7 @@ export function createOrbitalLaserVisual(): THREE.Group {
       transparent: true,
       opacity: 0.82,
       depthWrite: false,
+      toneMapped: false,
     })
   );
   flare.position.y = 1.5;
@@ -405,14 +446,26 @@ export interface IncursionVisualRig {
   group: THREE.Group;
   portalGroup: THREE.Group;
   portalUniforms: {
-    uTime: { value: number };
-    uOpacity: { value: number };
+    uTime: UniformNode<'float'>;
+    uOpacity: UniformNode<'float'>;
+  };
+  godRayGroup: THREE.Group;
+  godRayUniforms: {
+    uTime: UniformNode<'float'>;
+    uOpacity: UniformNode<'float'>;
   };
   portalRings: THREE.InstancedMesh[];
   portalShards: THREE.InstancedMesh;
 }
 
-function buildPortalRingXY(radiusVox: number, cellSize: number, colors: number[], opacity: number, jitterAmt = 0): THREE.InstancedMesh {
+function buildPortalRingXY(
+  radiusVox: number,
+  cellSize: number,
+  colors: number[],
+  opacity: number,
+  jitterAmt = 0,
+  hdrBoost = 1.0
+): THREE.InstancedMesh {
   const seen = new Set<string>();
   const coords: [number, number, number][] = [];
   const steps = Math.max(64, radiusVox * 10);
@@ -432,6 +485,7 @@ function buildPortalRingXY(radiusVox: number, cellSize: number, colors: number[]
     transparent: true,
     opacity,
     depthWrite: false,
+    toneMapped: hdrBoost <= 1.01,
   });
   const mesh = new THREE.InstancedMesh(VOXEL_UNIT_BOX, mat, Math.max(1, coords.length));
   const dummy = new THREE.Object3D();
@@ -443,6 +497,7 @@ function buildPortalRingXY(radiusVox: number, cellSize: number, colors: number[]
     dummy.updateMatrix();
     mesh.setMatrixAt(i, dummy.matrix);
     col.setHex(colors[i % colors.length]);
+    if (hdrBoost > 1.01) col.multiplyScalar(hdrBoost);
     mesh.setColorAt(i, col);
   }
   mesh.instanceMatrix.needsUpdate = true;
@@ -456,70 +511,85 @@ export function createIncursionVisual(): IncursionVisualRig {
   const portalGroup = new THREE.Group();
   portalGroup.rotation.x = Math.PI / 2;
   const portalUniforms = {
-    uTime: { value: 0 },
-    uOpacity: { value: 1 },
+    uTime: uniform(0),
+    uOpacity: uniform(1),
   };
-  const portalDiscMat = new THREE.ShaderMaterial({
+
+  const portalShader = Fn(() => {
+    const p = uv().mul(2.0).sub(1.0);
+    const r = length(p);
+    If(r.greaterThan(1.0), () => {
+      Discard();
+    });
+
+    const qUv = floor(p.mul(56.0)).div(56.0);
+    const qr = length(qUv);
+    const qAng = atan(qUv.y, qUv.x.add(1e-5));
+
+    const swirl1 = sin(qAng.mul(7.0).sub(qr.mul(18.0)).add(portalUniforms.uTime.mul(3.1)));
+    const swirl2 = cos(qAng.mul(11.0).add(qr.mul(24.0)).sub(portalUniforms.uTime.mul(4.4)));
+    const flames = smoothstep(
+      0.66,
+      0.96,
+      abs(sin(qAng.mul(8.0).add(sin(qr.mul(14.0).sub(portalUniforms.uTime.mul(2.2))).mul(1.6))))
+    );
+
+    const hashIn = floor(qUv.mul(56.0)).add(floor(portalUniforms.uTime.mul(5.0)));
+    const hp0 = fract(hashIn.mul(vec2(123.34, 456.21)));
+    const hp = hp0.add(dot(hp0, hp0.add(45.32)));
+    const ember = step(0.915, fract(hp.x.mul(hp.y)));
+
+    const voidBlack = vec3(0.015, 0.008, 0.006);
+    const charredAsh = vec3(0.11, 0.04, 0.02);
+    const burntOrange = vec3(1.2, 0.36, 0.05);
+    const moltenAmber = vec3(1.9, 0.88, 0.14);
+    const hotGold = vec3(2.8, 1.85, 0.72);
+
+    const col1 = mix(
+      voidBlack,
+      charredAsh,
+      smoothstep(0.18, 0.65, qr).mul(swirl1.mul(0.55).add(0.45))
+    );
+    const col2 = mix(
+      col1,
+      burntOrange,
+      smoothstep(0.46, 0.90, qr).mul(swirl2.mul(0.55).add(0.45))
+    );
+    const col3 = mix(
+      col2,
+      moltenAmber,
+      flames.mul(smoothstep(0.32, 0.95, qr)).mul(0.82)
+    );
+    const col = col3
+      .add(burntOrange.mul(smoothstep(0.76, 0.93, r).mul(1.35)))
+      .add(hotGold.mul(smoothstep(0.86, 0.96, r).mul(0.95)))
+      .add(mix(burntOrange, hotGold, 0.55).mul(ember).mul(smoothstep(0.25, 0.95, qr)).mul(0.72));
+
+    const edgeFade = float(1.0).sub(smoothstep(0.90, 1.0, r));
+    const alpha = clamp(
+      smoothstep(0.0, 0.16, r).mul(0.94).add(0.30).mul(edgeFade),
+      0.0,
+      1.0
+    ).mul(portalUniforms.uOpacity);
+
+    return vec4(col, alpha);
+  });
+
+  const portalDiscMat = new MeshBasicNodeMaterial({
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
-    uniforms: portalUniforms,
-    vertexShader: `
-      varying vec2 vUv;
-      void main() {
-        vUv = uv * 2.0 - 1.0;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      }
-    `,
-    fragmentShader: `
-      uniform float uTime;
-      uniform float uOpacity;
-      varying vec2 vUv;
-
-      float hash21(vec2 p) {
-        p = fract(p * vec2(123.34, 456.21));
-        p += dot(p, p + 45.32);
-        return fract(p.x * p.y);
-      }
-
-      void main() {
-        float r = length(vUv);
-        if (r > 1.0) discard;
-
-        vec2 qUv = floor(vUv * 56.0) / 56.0;
-        float qr = length(qUv);
-        float qAng = atan(qUv.y, qUv.x);
-
-        float swirl1 = sin(qAng * 7.0 - qr * 18.0 + uTime * 3.1);
-        float swirl2 = cos(qAng * 11.0 + qr * 24.0 - uTime * 4.4);
-        float flames = smoothstep(0.66, 0.96, abs(sin(qAng * 8.0 + sin(qr * 14.0 - uTime * 2.2) * 1.6)));
-        float ember = step(0.915, hash21(floor(qUv * 56.0) + floor(uTime * 5.0)));
-
-        vec3 voidBlack = vec3(0.015, 0.008, 0.006);
-        vec3 charredAsh = vec3(0.11, 0.04, 0.02);
-        vec3 burntOrange = vec3(0.86, 0.28, 0.04);
-        vec3 moltenAmber = vec3(1.0, 0.56, 0.08);
-        vec3 hotGold = vec3(1.0, 0.88, 0.55);
-
-        vec3 col = mix(voidBlack, charredAsh, smoothstep(0.18, 0.65, qr) * (0.45 + 0.55 * swirl1));
-        col = mix(col, burntOrange, smoothstep(0.46, 0.90, qr) * (0.45 + 0.55 * swirl2));
-        col = mix(col, moltenAmber, flames * smoothstep(0.32, 0.95, qr) * 0.82);
-        col += burntOrange * smoothstep(0.76, 0.93, r) * 1.35;
-        col += hotGold * smoothstep(0.86, 0.96, r) * 0.95;
-        col += mix(burntOrange, hotGold, 0.55) * ember * smoothstep(0.25, 0.95, qr) * 0.72;
-
-        float edgeFade = 1.0 - smoothstep(0.90, 1.0, r);
-        float alpha = clamp((0.94 * smoothstep(0.0, 0.16, r) + 0.30) * edgeFade, 0.0, 1.0) * uOpacity;
-        gl_FragColor = vec4(col, alpha);
-      }
-    `,
+    toneMapped: false,
+    fog: false,
   });
+  portalDiscMat.colorNode = portalShader();
+
   const portalDisc = new THREE.Mesh(new THREE.CircleGeometry(355, 72), portalDiscMat);
   portalGroup.add(portalDisc);
 
   const portalRings: THREE.InstancedMesh[] = [
-    buildPortalRingXY(31, 10.6, [0xfff7ed, 0xfbbf24, 0xf97316], 0.96, 0.45),
-    buildPortalRingXY(34, 10.8, [0xf97316, 0xea580c, 0xc2410c], 0.92, 1.25),
+    buildPortalRingXY(31, 10.6, [0xfff7ed, 0xfbbf24, 0xf97316], 0.96, 0.45, 2.2),
+    buildPortalRingXY(34, 10.8, [0xf97316, 0xea580c, 0xc2410c], 0.92, 1.25, 1.45),
     buildPortalRingXY(37, 11.2, [0x110a08, 0x1c1210, 0x9a3412, 0xea580c], 0.88, 1.9),
     buildPortalRingXY(40, 11.6, [0x090605, 0x7c2d12, 0xf97316, 0x18100d], 0.76, 2.6),
   ];
@@ -535,6 +605,7 @@ export function createIncursionVisual(): IncursionVisualRig {
     transparent: true,
     opacity: 0.92,
     depthWrite: false,
+    toneMapped: false,
   });
   const portalShards = new THREE.InstancedMesh(VOXEL_UNIT_BOX, shardMat, shardCount);
   const dummy = new THREE.Object3D();
@@ -550,7 +621,11 @@ export function createIncursionVisual(): IncursionVisualRig {
     dummy.scale.set(7.5, len, 7.5);
     dummy.updateMatrix();
     portalShards.setMatrixAt(i, dummy.matrix);
-    col.setHex(shardColors[i % shardColors.length]);
+    const hex = shardColors[i % shardColors.length];
+    col.setHex(hex);
+    if (hex === 0xea580c || hex === 0xf97316 || hex === 0xfbbf24) {
+      col.multiplyScalar(1.85);
+    }
     portalShards.setColorAt(i, col);
   }
   portalShards.instanceMatrix.needsUpdate = true;
@@ -558,10 +633,65 @@ export function createIncursionVisual(): IncursionVisualRig {
   portalGroup.add(portalShards);
   group.add(portalGroup);
 
+  const godRayUniforms = {
+    uTime: uniform(0),
+    uOpacity: uniform(0),
+  };
+  const godRayShader = Fn(() => {
+    const vUv = uv();
+    const viewDir = normalize(cameraPosition.sub(positionWorld));
+    const ndotv = abs(dot(normalize(normalWorld), viewDir));
+    const fresnel = pow(max(ndotv, 0.0001), 1.35);
+    const vFade = smoothstep(0.0, 0.28, vUv.y).mul(float(1.0).sub(smoothstep(0.75, 1.0, vUv.y)));
+
+    const ray1 = sin(vUv.x.mul(Math.PI * 14.0).add(godRayUniforms.uTime.mul(0.55)).sub(vUv.y.mul(2.4)))
+      .mul(0.5)
+      .add(0.5);
+    const ray2 = sin(vUv.x.mul(Math.PI * 26.0).sub(godRayUniforms.uTime.mul(0.85)).add(vUv.y.mul(3.2)))
+      .mul(0.5)
+      .add(0.5);
+    const rays = float(0.38).add(ray1.mul(0.36)).add(ray2.mul(0.26));
+
+    const rayColor = mix(vec3(1.15, 0.32, 0.05), vec3(2.1, 0.92, 0.22), vUv.y);
+    const alpha = fresnel.mul(vFade).mul(rays).mul(0.14).mul(godRayUniforms.uOpacity);
+    return vec4(rayColor, alpha);
+  });
+
+  const godRayMat = new MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    toneMapped: false,
+    fog: false,
+  });
+  godRayMat.colorNode = godRayShader();
+
+  const godRayGroup = new THREE.Group();
+  godRayGroup.position.set(0, -228, 0);
+  godRayGroup.visible = false;
+
+  const outerCone = new THREE.Mesh(
+    new THREE.CylinderGeometry(260, 440, 420, 48, 1, true),
+    godRayMat
+  );
+  godRayGroup.add(outerCone);
+
+  const innerCone = new THREE.Mesh(
+    new THREE.CylinderGeometry(175, 340, 415, 48, 1, true),
+    godRayMat
+  );
+  innerCone.rotation.y = 1.1;
+  godRayGroup.add(innerCone);
+
+  group.add(godRayGroup);
+
   return {
     group,
     portalGroup,
     portalUniforms,
+    godRayGroup,
+    godRayUniforms,
     portalRings,
     portalShards,
   };
@@ -576,7 +706,7 @@ export function createC4Mesh(): THREE.Group {
   group.add(pack);
   const led = new THREE.Mesh(
     new THREE.SphereGeometry(0.32, 10, 8),
-    new THREE.MeshBasicMaterial({ color: new THREE.Color(3.5, 0.15, 0.15) })
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(3.5, 0.15, 0.15), toneMapped: false })
   );
   led.position.set(0, 0.45, 0);
   led.name = 'c4_led';

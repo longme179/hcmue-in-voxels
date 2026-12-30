@@ -66,6 +66,7 @@ export interface ToolStateCallbacks {
   onActiveTornadoCountChange?: (count: number) => void;
   onIncursionStateChange?: (state: IncursionState) => void;
   onIncursionIntensity?: (intensity: number) => void;
+  onPortalLightIntensity?: (intensity: number) => void;
 }
 
 const PIERCE_SAMPLE_DEPTHS_M = [0, 5.5, 11.5, 17.5, 23.5];
@@ -612,9 +613,11 @@ export class ToolManager {
     if (this.activeIncursion) return;
 
     const rig = createIncursionVisual();
-    rig.group.position.set(0, 0, 0);
-    rig.portalGroup.position.set(0, INCURSION_PORTAL_Y, 0);
+    rig.group.position.set(0, INCURSION_PORTAL_Y, 0);
+    rig.portalGroup.position.set(0, 0, 0);
     rig.portalGroup.scale.setScalar(0.02);
+    rig.godRayGroup.visible = false;
+    rig.godRayUniforms.uOpacity.value = 0;
     this.scene.add(rig.group);
 
     const startPos = new THREE.Vector3(0, INCURSION_EMERGE_START_Y, 0);
@@ -654,6 +657,7 @@ export class ToolManager {
     this.voxelWorld.setZeroGravity(false);
     this.voxelWorld.destroyIncursionMirrorIsland();
     this.callbacks.onIncursionIntensity?.(0);
+    this.callbacks.onPortalLightIntensity?.(0);
     this.callbacks.onIncursionStateChange?.('idle');
   }
 
@@ -686,12 +690,21 @@ export class ToolManager {
       rig.portalShards.rotation.z += realDt * 0.22;
     }
 
+    let portalOpen = 0;
+    let portalOpacity = 0;
+
     if (inc.age < INCURSION_PORTAL_OPEN_SEC) {
       const t = inc.age / INCURSION_PORTAL_OPEN_SEC;
       const ease = 1 - Math.pow(1 - t, 3);
+      portalOpen = ease;
+      portalOpacity = Math.min(1, t * 2.0);
       rig.portalGroup.visible = true;
       rig.portalGroup.scale.setScalar(0.02 + ease * 0.98);
-      rig.portalUniforms.uOpacity.value = Math.min(1, t * 2.0);
+      rig.portalUniforms.uOpacity.value = portalOpacity;
+      rig.godRayUniforms.uTime.value = inc.age;
+      rig.godRayUniforms.uOpacity.value = portalOpen * portalOpacity;
+      rig.godRayGroup.visible = portalOpacity > 0.02;
+      this.callbacks.onPortalLightIntensity?.(portalOpen * portalOpacity);
       this.voxelWorld.mirrorIslandRoot.visible = false;
       return;
     }
@@ -708,6 +721,8 @@ export class ToolManager {
       }
 
       if (!inc.clipCleared) {
+        portalOpen = 1.0;
+        portalOpacity = 1.0;
         rig.portalGroup.visible = true;
         rig.portalGroup.scale.setScalar(1.0 + 0.015 * Math.sin(inc.age * 3.2));
         rig.portalUniforms.uOpacity.value = 1.0;
@@ -727,10 +742,14 @@ export class ToolManager {
         const closeT = (inc.age - inc.portalCloseStartAge) / INCURSION_PORTAL_CLOSE_DUR_SEC;
         if (closeT < 1) {
           const closeEase = 1 - closeT * closeT;
+          portalOpen = Math.max(0, closeEase);
+          portalOpacity = Math.max(0, closeEase);
           rig.portalGroup.visible = true;
           rig.portalGroup.scale.setScalar(Math.max(0.01, closeEase));
-          rig.portalUniforms.uOpacity.value = Math.max(0, closeEase);
+          rig.portalUniforms.uOpacity.value = portalOpacity;
         } else {
+          portalOpen = 0;
+          portalOpacity = 0;
           rig.portalGroup.visible = false;
         }
       }
@@ -773,8 +792,15 @@ export class ToolManager {
         }
       }
     } else {
+      portalOpen = 0;
+      portalOpacity = 0;
       rig.portalGroup.visible = false;
     }
+
+    rig.godRayUniforms.uTime.value = inc.age;
+    rig.godRayUniforms.uOpacity.value = portalOpen * portalOpacity;
+    rig.godRayGroup.visible = portalOpacity > 0.02;
+    this.callbacks.onPortalLightIntensity?.(portalOpen * portalOpacity);
   }
 
   public update(simDt: number, realDt: number): void {
@@ -902,6 +928,7 @@ export class ToolManager {
   public reset(): void {
     this.clearTornadoes();
     this.abortIncursion();
+    this.callbacks.onPortalLightIntensity?.(0);
     for (const hp of this.hollowPurples) this.scene.remove(hp.rig.group);
     this.hollowPurples = [];
     for (const c4 of this.c4List) this.scene.remove(c4.mesh);

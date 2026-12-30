@@ -1,4 +1,36 @@
 import * as THREE from 'three';
+import {
+  MeshStandardNodeMaterial,
+  StorageBufferAttribute,
+  StorageInstancedBufferAttribute,
+  type ComputeNode,
+  type WebGPURenderer,
+} from 'three/webgpu';
+import {
+  Fn,
+  If,
+  abs,
+  clamp,
+  cos,
+  float,
+  instanceIndex,
+  max,
+  min,
+  normalGeometry,
+  positionGeometry,
+  pow,
+  rotate,
+  select,
+  sin,
+  sqrt,
+  storage,
+  transformNormalToView,
+  uint,
+  uniform,
+  varying,
+  vec3,
+  vec4,
+} from 'three/tsl';
 
 interface SingleVoxel {
   active: boolean;
@@ -57,6 +89,10 @@ const MERGE_CLUSTER_SIZE = 5;
 const MERGE_CELL_SIZE_M = 1.85;
 const MERGE_INTERVAL_SEC = 0.35;
 
+const GPU_MAX_VOXELS = 32768;
+const GPU_MAX_VOXELS_MASK = GPU_MAX_VOXELS - 1;
+const GPU_SPAWN_BATCH = 1024;
+
 export class VoxelDebrisPool {
   private readonly maxVoxels = 6500;
   private readonly maxPuffs = 360;
@@ -87,6 +123,53 @@ export class VoxelDebrisPool {
 
   private scene: THREE.Scene;
   private islandRoot: THREE.Group;
+
+  // WebGPU Compute Debris state (32,768 GPU-simulated voxels + HDR glowing sparks)
+  private renderer: WebGPURenderer | null = null;
+  private gpuEnabled = false;
+  private gpuVoxMesh: THREE.InstancedMesh | null = null;
+
+  private posSizeAttr: StorageInstancedBufferAttribute | null = null;
+  private velLifeAttr: StorageInstancedBufferAttribute | null = null;
+  private rotMaxAttr: StorageInstancedBufferAttribute | null = null;
+  private colFlagsAttr: StorageInstancedBufferAttribute | null = null;
+
+  private spawnPosSizeArr = new Float32Array(GPU_SPAWN_BATCH * 4);
+  private spawnVelLifeArr = new Float32Array(GPU_SPAWN_BATCH * 4);
+  private spawnRotMaxArr = new Float32Array(GPU_SPAWN_BATCH * 4);
+  private spawnColFlagsArr = new Float32Array(GPU_SPAWN_BATCH * 4);
+  private spawnPosSizeAttr: StorageBufferAttribute | null = null;
+  private spawnVelLifeAttr: StorageBufferAttribute | null = null;
+  private spawnRotMaxAttr: StorageBufferAttribute | null = null;
+  private spawnColFlagsAttr: StorageBufferAttribute | null = null;
+
+  private computeSpawn: ComputeNode | null = null;
+  private computeUpdate: ComputeNode | null = null;
+  private computeReset: ComputeNode | null = null;
+
+  private uSpawnBase = uniform(0, 'uint');
+  private uSpawnCount = uniform(0, 'uint');
+  private uDt = uniform(0.016);
+  private uZeroG = uniform(0.0);
+  private uTime = uniform(0.0);
+  private uRevGravStrength = uniform(0.0);
+  private uRevGravCeilY = uniform(200.0);
+  private uRevGravDt = uniform(0.0);
+  private uBlastPosRad = uniform(new THREE.Vector4(0, 0, 0, 1));
+  private uBlastStrength = uniform(0.0);
+  private uVortexPosRad = uniform(new THREE.Vector4(0, 0, 0, 1));
+  private uVortexHeight = uniform(0.0);
+  private uVortexDt = uniform(0.0);
+  private uPullPosRad = uniform(new THREE.Vector4(0, 0, 0, 1));
+  private uPullStrength = uniform(0.0);
+  private uPullDt = uniform(0.0);
+
+  private pendingSpawnCount = 0;
+  private gpuRingCursor = 0;
+  private gpuSimTime = 0;
+  private gpuActiveApprox = 0;
+  private gpuRecountTimer = 0;
+  private gpuSlotExpiry = new Float32Array(GPU_MAX_VOXELS);
 
   constructor(scene: THREE.Scene, islandRoot: THREE.Group) {
     this.scene = scene;
@@ -127,8 +210,9 @@ export class VoxelDebrisPool {
     const puffMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.44,
       depthWrite: false,
+      toneMapped: false,
     });
     this.puffMesh = new THREE.InstancedMesh(puffGeo, puffMat, this.maxPuffs);
     this.puffMesh.frustumCulled = false;
@@ -174,6 +258,422 @@ export class VoxelDebrisPool {
       polygonOffsetUnits: -4,
     });
     this.islandRoot.add(this.scorchGroup);
+  }
+
+  public initRenderer(renderer: WebGPURenderer): void {
+    this.renderer = renderer;
+    const isWebGPU = Boolean((renderer.backend as { isWebGPUBackend?: boolean })?.isWebGPUBackend);
+    if (isWebGPU && !this.gpuEnabled) {
+      this.initGpuComputeDebris();
+    }
+  }
+
+  private initGpuComputeDebris(): void {
+    this.gpuEnabled = true;
+    this.voxMesh.visible = false;
+
+    this.posSizeAttr = new StorageInstancedBufferAttribute(new Float32Array(GPU_MAX_VOXELS * 4), 4);
+    this.velLifeAttr = new StorageInstancedBufferAttribute(new Float32Array(GPU_MAX_VOXELS * 4), 4);
+    this.rotMaxAttr = new StorageInstancedBufferAttribute(new Float32Array(GPU_MAX_VOXELS * 4), 4);
+    this.colFlagsAttr = new StorageInstancedBufferAttribute(new Float32Array(GPU_MAX_VOXELS * 4), 4);
+
+    this.spawnPosSizeAttr = new StorageBufferAttribute(this.spawnPosSizeArr, 4);
+    this.spawnVelLifeAttr = new StorageBufferAttribute(this.spawnVelLifeArr, 4);
+    this.spawnRotMaxAttr = new StorageBufferAttribute(this.spawnRotMaxArr, 4);
+    this.spawnColFlagsAttr = new StorageBufferAttribute(this.spawnColFlagsArr, 4);
+
+    // Read-write storage views for compute kernels
+    const posSizeStorage = storage(this.posSizeAttr, 'vec4');
+    const velLifeStorage = storage(this.velLifeAttr, 'vec4');
+    const rotMaxStorage = storage(this.rotMaxAttr, 'vec4');
+    const colFlagsStorage = storage(this.colFlagsAttr, 'vec4');
+
+    // Read-only staging views for spawn kernel
+    const spawnPosSizeStorage = storage(this.spawnPosSizeAttr, 'vec4').toReadOnly();
+    const spawnVelLifeStorage = storage(this.spawnVelLifeAttr, 'vec4').toReadOnly();
+    const spawnRotMaxStorage = storage(this.spawnRotMaxAttr, 'vec4').toReadOnly();
+    const spawnColFlagsStorage = storage(this.spawnColFlagsAttr, 'vec4').toReadOnly();
+
+    // Separate read-only views for vertex/fragment rendering
+    const renderPosSizeStorage = storage(this.posSizeAttr, 'vec4').toReadOnly();
+    const renderVelLifeStorage = storage(this.velLifeAttr, 'vec4').toReadOnly();
+    const renderRotMaxStorage = storage(this.rotMaxAttr, 'vec4').toReadOnly();
+    const renderColFlagsStorage = storage(this.colFlagsAttr, 'vec4').toReadOnly();
+
+    // 1. Race-free GPU spawn staging kernel (1024 slots/dispatch)
+    this.computeSpawn = Fn(() => {
+      If(instanceIndex.lessThan(this.uSpawnCount), () => {
+        const dstIdx = this.uSpawnBase.add(instanceIndex).bitAnd(uint(GPU_MAX_VOXELS_MASK));
+        posSizeStorage.element(dstIdx).assign(spawnPosSizeStorage.element(instanceIndex));
+        velLifeStorage.element(dstIdx).assign(spawnVelLifeStorage.element(instanceIndex));
+        rotMaxStorage.element(dstIdx).assign(spawnRotMaxStorage.element(instanceIndex));
+        colFlagsStorage.element(dstIdx).assign(spawnColFlagsStorage.element(instanceIndex));
+      });
+    })().compute(GPU_SPAWN_BATCH);
+
+    // 2. GPU reset kernel (zeroes all 32,768 slots without CPU buffer clobber)
+    this.computeReset = Fn(() => {
+      posSizeStorage.element(instanceIndex).assign(vec4(0.0, -9999.0, 0.0, 0.0));
+      velLifeStorage.element(instanceIndex).assign(vec4(0.0, 0.0, 0.0, 0.0));
+    })().compute(GPU_MAX_VOXELS);
+
+    // 3. Main 32,768-voxel physics & force compute kernel
+    this.computeUpdate = Fn(() => {
+      const posSize = posSizeStorage.element(instanceIndex).toVar();
+      const size = posSize.w.toVar();
+
+      If(size.greaterThan(0.001), () => {
+        const velLife = velLifeStorage.element(instanceIndex).toVar();
+        const rotMax = rotMaxStorage.element(instanceIndex).toVar();
+
+        const px = posSize.x.toVar();
+        const py = posSize.y.toVar();
+        const pz = posSize.z.toVar();
+
+        const vx = velLife.x.toVar();
+        const vy = velLife.y.toVar();
+        const vz = velLife.z.toVar();
+        const life = velLife.w.toVar();
+
+        const rx = rotMax.x.toVar();
+        const ry = rotMax.y.toVar();
+        const rz = rotMax.z.toVar();
+        const maxLife = rotMax.w;
+
+        const dt = this.uDt;
+        const fIdx = float(instanceIndex);
+
+        const spinX = sin(fIdx.mul(1.73).add(0.41)).mul(2.6);
+        const spinY = cos(fIdx.mul(2.31).add(1.17)).mul(2.6);
+        const spinZ = sin(fIdx.mul(3.19).add(2.03)).mul(2.6);
+
+        // One-shot blast impulse
+        If(this.uBlastStrength.greaterThan(0.001), () => {
+          const bdx = px.sub(this.uBlastPosRad.x);
+          const bdy = py.sub(this.uBlastPosRad.y);
+          const bdz = pz.sub(this.uBlastPosRad.z);
+          const bdSq = bdx.mul(bdx).add(bdy.mul(bdy)).add(bdz.mul(bdz));
+          const bRad = max(this.uBlastPosRad.w, float(0.01));
+          const bRadSq = bRad.mul(bRad);
+          If(bdSq.lessThan(bRadSq).and(bdSq.greaterThan(0.01)), () => {
+            const bd = sqrt(bdSq);
+            const fall = float(1.0).sub(bd.div(bRad));
+            const invD = float(1.0).div(bd);
+            const boost = min(float(20.0), float(4.5).add(this.uBlastStrength.mul(0.011)).mul(fall));
+            vx.addAssign(bdx.mul(invD).mul(boost));
+            vy.addAssign(min(float(11.0), max(float(2.2), bdy.mul(invD).add(0.24).mul(boost))));
+            vz.addAssign(bdz.mul(invD).mul(boost));
+          });
+        });
+
+        // Tornado vortex swirl
+        If(this.uVortexHeight.greaterThan(0.001), () => {
+          const vdx = this.uVortexPosRad.x.sub(px);
+          const vdz = this.uVortexPosRad.z.sub(pz);
+          const vd = sqrt(vdx.mul(vdx).add(vdz.mul(vdz)));
+          const relY = py.sub(this.uVortexPosRad.y);
+          const vRad = max(this.uVortexPosRad.w, float(0.01));
+          If(vd.lessThan(vRad).and(relY.greaterThan(-10.0)).and(relY.lessThan(this.uVortexHeight)), () => {
+            const fall = float(1.0).sub(vd.div(vRad));
+            const safeInv = select(vd.greaterThan(0.2), float(1.0).div(max(vd, float(0.2))), float(0.0));
+            const nx = vdx.mul(safeInv);
+            const nz = vdz.mul(safeInv);
+            const vdt = this.uVortexDt;
+            vx.addAssign(nx.mul(46.0).sub(nz.mul(92.0)).mul(fall).mul(vdt));
+            vz.addAssign(nz.mul(46.0).add(nx.mul(92.0)).mul(fall).mul(vdt));
+            vy.addAssign(float(58.0).mul(fall).mul(vdt));
+          });
+        });
+
+        // Purple singularity pull
+        If(this.uPullStrength.greaterThan(0.001), () => {
+          const pdx = this.uPullPosRad.x.sub(px);
+          const pdy = this.uPullPosRad.y.sub(py);
+          const pdz = this.uPullPosRad.z.sub(pz);
+          const pdSq = pdx.mul(pdx).add(pdy.mul(pdy)).add(pdz.mul(pdz));
+          const pRad = max(this.uPullPosRad.w, float(0.01));
+          const pRadSq = pRad.mul(pRad);
+          If(pdSq.lessThan(pRadSq).and(pdSq.greaterThan(1.0)), () => {
+            const pd = sqrt(pdSq);
+            const fall = float(1.0).sub(pd.div(pRad));
+            const invD = float(1.0).div(pd);
+            const pull = this.uPullStrength.mul(fall).mul(this.uPullDt).mul(1.4);
+            vx.addAssign(pdx.mul(invD).sub(pdz.mul(invD).mul(0.45)).mul(pull));
+            vy.addAssign(pdy.mul(invD).mul(pull));
+            vz.addAssign(pdz.mul(invD).add(pdx.mul(invD).mul(0.45)).mul(pull));
+          });
+        });
+
+        If(this.uZeroG.greaterThan(0.5), () => {
+          // Permanent zero-G floating debris field — never expires
+          const zeroDrag = pow(float(0.52), dt);
+          vx.mulAssign(zeroDrag);
+          vy.mulAssign(zeroDrag);
+          vz.mulAssign(zeroDrag);
+
+          const phase = fIdx.mul(0.73);
+          const driftX = sin(this.uTime.mul(0.35).add(phase)).mul(0.85);
+          const driftY = cos(this.uTime.mul(0.42).add(phase.mul(1.3))).mul(0.65);
+          const driftZ = cos(this.uTime.mul(0.31).add(phase.mul(0.9))).mul(0.85);
+
+          const rSq = px.mul(px).add(pz.mul(pz));
+          If(rSq.greaterThan(330.0 * 330.0), () => {
+            vx.subAssign(px.mul(0.008).mul(dt));
+            vz.subAssign(pz.mul(0.008).mul(dt));
+          });
+
+          If(py.lessThan(-115.0), () => {
+            vy.addAssign(float(3.0).mul(dt));
+          }).ElseIf(py.greaterThan(235.0), () => {
+            vy.subAssign(float(3.0).mul(dt));
+          });
+
+          px.addAssign(vx.add(driftX).mul(dt));
+          py.addAssign(vy.add(driftY).mul(dt));
+          pz.addAssign(vz.add(driftZ).mul(dt));
+
+          rx.addAssign(spinX.mul(dt).mul(0.24));
+          ry.addAssign(spinY.mul(dt).mul(0.24));
+          rz.addAssign(spinZ.mul(dt).mul(0.24));
+
+          posSizeStorage.element(instanceIndex).assign(vec4(px, py, pz, size));
+          velLifeStorage.element(instanceIndex).assign(vec4(vx, vy, vz, life));
+          rotMaxStorage.element(instanceIndex).assign(vec4(rx, ry, rz, maxLife));
+        }).Else(() => {
+          life.addAssign(dt);
+
+          If(life.greaterThanEqual(maxLife).or(py.lessThan(-320.0)), () => {
+            posSizeStorage.element(instanceIndex).assign(vec4(0.0, -9999.0, 0.0, 0.0));
+            velLifeStorage.element(instanceIndex).assign(vec4(0.0, 0.0, 0.0, 0.0));
+          }).Else(() => {
+            // Subtle reverse gravity upward lift during Incursion approach
+            If(this.uRevGravStrength.greaterThan(0.01).and(py.lessThan(this.uRevGravCeilY.sub(4.0))), () => {
+              const rStr = this.uRevGravStrength;
+              const rdt = this.uRevGravDt;
+              const liftAccel = float(DEBRIS_GRAVITY_MPS2).mul(float(0.98).add(rStr.mul(0.24)));
+              const maxRise = float(2.6).add(rStr.mul(4.8));
+              const horizDamp = pow(float(0.55), rdt);
+              vy.addAssign(liftAccel.mul(rdt));
+              If(vy.greaterThan(maxRise), () => {
+                vy.addAssign(maxRise.sub(vy).mul(min(float(1.0), rdt.mul(3.5))));
+              });
+              vx.mulAssign(horizDamp);
+              vz.mulAssign(horizDamp);
+            });
+
+            // Gravity & air drag
+            const airDamp = pow(float(DEBRIS_AIR_DRAG_PER_SEC), dt);
+            vy.subAssign(float(DEBRIS_GRAVITY_MPS2).mul(dt));
+            vx.mulAssign(airDamp);
+            vz.mulAssign(airDamp);
+
+            px.addAssign(vx.mul(dt));
+            py.addAssign(vy.mul(dt));
+            pz.addAssign(vz.mul(dt));
+
+            // Campus floating island ellipse floor collision: (px/228)^2 + (pz/302)^2 < 1.0
+            const ex = px.div(228.0);
+            const ez = pz.div(302.0);
+            const ellipseD2 = ex.mul(ex).add(ez.mul(ez));
+            const halfSize = size.mul(0.5);
+            If(ellipseD2.lessThan(1.0).and(py.lessThan(halfSize)).and(py.greaterThan(-4.0)), () => {
+              py.assign(halfSize);
+              If(abs(vy).greaterThan(2.2), () => {
+                vy.assign(vy.negate().mul(DEBRIS_FLOOR_BOUNCE));
+              }).Else(() => {
+                vy.assign(0.0);
+              });
+              vx.mulAssign(DEBRIS_FLOOR_FRICTION);
+              vz.mulAssign(DEBRIS_FLOOR_FRICTION);
+              const hSpeedSq = vx.mul(vx).add(vz.mul(vz));
+              If(abs(vy).lessThan(1.2).and(hSpeedSq.lessThan(1.0)), () => {
+                vx.assign(0.0);
+                vy.assign(0.0);
+                vz.assign(0.0);
+              });
+            });
+
+            // Tumble proportional to linear velocity so settled voxels come to rest
+            const speedSq = vx.mul(vx).add(vy.mul(vy)).add(vz.mul(vz));
+            const spinScale = min(float(1.0), sqrt(speedSq).mul(0.35));
+            rx.addAssign(spinX.mul(dt).mul(spinScale));
+            ry.addAssign(spinY.mul(dt).mul(spinScale));
+            rz.addAssign(spinZ.mul(dt).mul(spinScale));
+
+            posSizeStorage.element(instanceIndex).assign(vec4(px, py, pz, size));
+            velLifeStorage.element(instanceIndex).assign(vec4(vx, vy, vz, life));
+            rotMaxStorage.element(instanceIndex).assign(vec4(rx, ry, rz, maxLife));
+          });
+        });
+      });
+    })().compute(GPU_MAX_VOXELS);
+
+    // 4. GPU-driven InstancedMesh reading directly from storage buffers via MeshStandardNodeMaterial
+    const gpuBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+    const gpuVoxMat = new MeshStandardNodeMaterial({
+      roughness: 0.84,
+      metalness: 0.05,
+    });
+
+    const vPosSize = renderPosSizeStorage.element(instanceIndex);
+    const vVelLife = renderVelLifeStorage.element(instanceIndex);
+    const vRotMax = renderRotMaxStorage.element(instanceIndex);
+    const vColFlags = renderColFlagsStorage.element(instanceIndex);
+
+    const lifeRatio = vVelLife.w.div(max(vRotMax.w, float(0.001)));
+    const fade = select(
+      this.uZeroG.greaterThan(0.5),
+      float(1.0),
+      clamp(float(1.0).sub(lifeRatio.sub(0.88).div(0.12)), float(0.0), float(1.0))
+    );
+    const isAlive = vPosSize.w.greaterThan(0.001);
+    const activeScale = select(isAlive, vPosSize.w.mul(fade), float(0.0));
+
+    const rotatedPos = rotate(positionGeometry.mul(activeScale), vRotMax.xyz);
+    gpuVoxMat.positionNode = select(isAlive, rotatedPos.add(vPosSize.xyz), vec3(0.0, -9999.0, 0.0));
+
+    const vWorldNormal = varying(rotate(normalGeometry, vRotMax.xyz), 'vDebrisNormal');
+    gpuVoxMat.normalNode = transformNormalToView(vWorldNormal.normalize());
+
+    const vDebrisColFlags = varying(vColFlags, 'vDebrisColFlags');
+    gpuVoxMat.colorNode = vDebrisColFlags.xyz;
+    gpuVoxMat.emissiveNode = select(
+      vDebrisColFlags.w.greaterThan(0.5),
+      vDebrisColFlags.xyz.mul(vDebrisColFlags.w.mul(2.2)),
+      vec3(0.0, 0.0, 0.0)
+    );
+
+    const gpuMesh = new THREE.InstancedMesh(gpuBoxGeo, gpuVoxMat, GPU_MAX_VOXELS);
+    gpuMesh.frustumCulled = false;
+    gpuMesh.castShadow = false;
+    gpuMesh.receiveShadow = true;
+    gpuMesh.count = GPU_MAX_VOXELS;
+    gpuMesh.visible = false;
+
+    // Initialize instanceMatrix to identity so internal Three.js passes see valid transforms
+    const matArr = gpuMesh.instanceMatrix.array as Float32Array;
+    for (let i = 0; i < GPU_MAX_VOXELS; i++) {
+      const o = i * 16;
+      matArr[o] = 1;
+      matArr[o + 5] = 1;
+      matArr[o + 10] = 1;
+      matArr[o + 15] = 1;
+    }
+    gpuMesh.instanceMatrix.needsUpdate = true;
+
+    this.gpuVoxMesh = gpuMesh;
+    this.scene.add(gpuMesh);
+
+    // Migrate any CPU voxels that might have been spawned prior to initRenderer()
+    if (this.activeVoxCount > 0) {
+      for (let i = 0; i < this.activeVoxCount; i++) {
+        const v = this.voxels[i];
+        this.tmpColor.setRGB(v.cr / 255, v.cg / 255, v.cb / 255, THREE.SRGBColorSpace);
+        this.enqueueGpuVoxel(
+          v.px, v.py, v.pz,
+          v.vx, v.vy, v.vz,
+          v.size,
+          this.tmpColor.r, this.tmpColor.g, this.tmpColor.b,
+          Math.max(1, v.maxLife - v.life),
+          0.0
+        );
+        v.active = false;
+        v.settled = false;
+      }
+      this.activeVoxCount = 0;
+      this.voxMesh.count = 0;
+    }
+  }
+
+  private enqueueGpuVoxel(
+    wx: number,
+    wy: number,
+    wz: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    size: number,
+    linR: number,
+    linG: number,
+    linB: number,
+    maxLife: number,
+    flags: number
+  ): void {
+    if (this.pendingSpawnCount >= GPU_SPAWN_BATCH) {
+      this.flushGpuSpawns();
+    }
+    const k = this.pendingSpawnCount++;
+    const o = k * 4;
+    this.spawnPosSizeArr[o] = wx;
+    this.spawnPosSizeArr[o + 1] = wy;
+    this.spawnPosSizeArr[o + 2] = wz;
+    this.spawnPosSizeArr[o + 3] = size;
+
+    this.spawnVelLifeArr[o] = vx;
+    this.spawnVelLifeArr[o + 1] = vy;
+    this.spawnVelLifeArr[o + 2] = vz;
+    this.spawnVelLifeArr[o + 3] = 0;
+
+    this.spawnRotMaxArr[o] = Math.random() * 6.283185;
+    this.spawnRotMaxArr[o + 1] = Math.random() * 6.283185;
+    this.spawnRotMaxArr[o + 2] = Math.random() * 6.283185;
+    this.spawnRotMaxArr[o + 3] = maxLife;
+
+    this.spawnColFlagsArr[o] = linR;
+    this.spawnColFlagsArr[o + 1] = linG;
+    this.spawnColFlagsArr[o + 2] = linB;
+    this.spawnColFlagsArr[o + 3] = flags;
+
+    const dst = (this.gpuRingCursor + k) & GPU_MAX_VOXELS_MASK;
+    if (this.gpuSlotExpiry[dst] <= this.gpuSimTime) {
+      this.gpuActiveApprox++;
+    }
+    this.gpuSlotExpiry[dst] = this.gpuSimTime + maxLife;
+  }
+
+  private flushGpuSpawns(): void {
+    if (
+      !this.gpuEnabled ||
+      this.pendingSpawnCount === 0 ||
+      !this.renderer ||
+      !this.computeSpawn ||
+      !this.spawnPosSizeAttr ||
+      !this.spawnVelLifeAttr ||
+      !this.spawnRotMaxAttr ||
+      !this.spawnColFlagsAttr
+    ) {
+      return;
+    }
+
+    const count = this.pendingSpawnCount;
+    const floatCount = count * 4;
+
+    this.spawnPosSizeAttr.clearUpdateRanges();
+    this.spawnPosSizeAttr.addUpdateRange(0, floatCount);
+    this.spawnPosSizeAttr.needsUpdate = true;
+
+    this.spawnVelLifeAttr.clearUpdateRanges();
+    this.spawnVelLifeAttr.addUpdateRange(0, floatCount);
+    this.spawnVelLifeAttr.needsUpdate = true;
+
+    this.spawnRotMaxAttr.clearUpdateRanges();
+    this.spawnRotMaxAttr.addUpdateRange(0, floatCount);
+    this.spawnRotMaxAttr.needsUpdate = true;
+
+    this.spawnColFlagsAttr.clearUpdateRanges();
+    this.spawnColFlagsAttr.addUpdateRange(0, floatCount);
+    this.spawnColFlagsAttr.needsUpdate = true;
+
+    this.uSpawnBase.value = this.gpuRingCursor;
+    this.uSpawnCount.value = count;
+    void this.renderer.compute(this.computeSpawn);
+
+    this.gpuRingCursor = (this.gpuRingCursor + count) & GPU_MAX_VOXELS_MASK;
+    this.pendingSpawnCount = 0;
+
+    if (this.gpuVoxMesh && !this.gpuVoxMesh.visible) {
+      this.gpuVoxMesh.visible = true;
+    }
   }
 
   private swapRemoveVoxel(idx: number): void {
@@ -225,6 +725,21 @@ export class VoxelDebrisPool {
     g: number,
     b: number
   ): void {
+    if (this.gpuEnabled) {
+      this.tmpColor.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
+      const voxSize = size * (0.84 + Math.random() * 0.24);
+      const maxLife = 26 + Math.random() * 16;
+      this.enqueueGpuVoxel(
+        wx, wy, wz,
+        vx, vy, vz,
+        voxSize,
+        this.tmpColor.r, this.tmpColor.g, this.tmpColor.b,
+        maxLife,
+        0.0
+      );
+      return;
+    }
+
     let idx: number;
     if (this.activeVoxCount < this.maxVoxels) {
       idx = this.activeVoxCount++;
@@ -267,6 +782,14 @@ export class VoxelDebrisPool {
   }
 
   public blastVoxels(cx: number, cy: number, cz: number, radius: number, strength: number): void {
+    if (this.gpuEnabled) {
+      if (strength >= this.uBlastStrength.value) {
+        this.uBlastPosRad.value.set(cx, cy, cz, radius);
+        this.uBlastStrength.value = strength;
+      }
+      return;
+    }
+
     const rSq = radius * radius;
     for (let i = 0; i < this.activeVoxCount; i++) {
       const v = this.voxels[i];
@@ -290,6 +813,13 @@ export class VoxelDebrisPool {
   }
 
   public vortexVoxels(cx: number, cy: number, cz: number, radius: number, height: number, dt: number): void {
+    if (this.gpuEnabled) {
+      this.uVortexPosRad.value.set(cx, cy, cz, radius);
+      this.uVortexHeight.value = height;
+      this.uVortexDt.value = dt;
+      return;
+    }
+
     for (let i = 0; i < this.activeVoxCount; i++) {
       const v = this.voxels[i];
       const dx = cx - v.px;
@@ -308,6 +838,13 @@ export class VoxelDebrisPool {
   }
 
   public pullVoxels(cx: number, cy: number, cz: number, radius: number, strength: number, dt: number): void {
+    if (this.gpuEnabled) {
+      this.uPullPosRad.value.set(cx, cy, cz, radius);
+      this.uPullStrength.value = strength;
+      this.uPullDt.value = dt;
+      return;
+    }
+
     const rSq = radius * radius;
     for (let i = 0; i < this.activeVoxCount; i++) {
       const v = this.voxels[i];
@@ -356,19 +893,54 @@ export class VoxelDebrisPool {
       p.grow = isFire ? 3.5 : 1.4;
 
       if (isFire) {
-        p.cr = 1.0; p.cg = 0.48 + Math.random() * 0.35; p.cb = 0.12;
+        p.cr = 2.6;
+        p.cg = 1.15 + Math.random() * 0.95;
+        p.cb = 0.22;
       } else {
         const g = 0.58 + Math.random() * 0.22;
-        p.cr = g * 1.03; p.cg = g; p.cb = g * 0.96;
+        p.cr = g * 1.03;
+        p.cg = g;
+        p.cb = g * 0.96;
       }
       this.tmpColor.setRGB(p.cr, p.cg, p.cb);
       this.puffMesh.setColorAt(idx, this.tmpColor);
     }
     if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
+
+    // Emit incandescent HDR GPU ember sparks into the 32,768-slot WebGPU compute pool
+    if (this.gpuEnabled && fireRatio > 0.15) {
+      const sparkCount = Math.min(48, Math.max(4, Math.round(count * fireRatio * 2.2)));
+      for (let i = 0; i < sparkCount; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const spd = 8.0 + Math.random() * 22.0;
+        const hot = Math.random();
+        const linR = 1.9 + hot * 0.9;
+        const linG = 0.65 + hot * 1.15;
+        const linB = 0.12 + hot * 0.25;
+        this.enqueueGpuVoxel(
+          origin.x + (Math.random() - 0.5) * radius * 0.7,
+          origin.y + Math.random() * radius * 0.45,
+          origin.z + (Math.random() - 0.5) * radius * 0.7,
+          Math.cos(a) * spd,
+          7.0 + Math.random() * 17.0,
+          Math.sin(a) * spd,
+          0.18 + Math.random() * 0.22,
+          linR,
+          linG,
+          linB,
+          0.55 + Math.random() * 0.95,
+          1.0
+        );
+      }
+    }
   }
 
   public setZeroGravityMode(enabled: boolean): void {
     this.zeroGravityMode = enabled;
+    if (this.gpuEnabled) {
+      this.uZeroG.value = enabled ? 1.0 : 0.0;
+      return;
+    }
     if (enabled) {
       for (let i = 0; i < this.activeVoxCount; i++) {
         const v = this.voxels[i];
@@ -391,6 +963,14 @@ export class VoxelDebrisPool {
     isSolidWorld?: (wx: number, wy: number, wz: number) => boolean
   ): void {
     if (strength <= 0.01 || dt <= 0) return;
+
+    if (this.gpuEnabled) {
+      this.uRevGravCeilY.value = ceilingY;
+      this.uRevGravStrength.value = strength;
+      this.uRevGravDt.value = dt;
+      return;
+    }
+
     const liftAccel = DEBRIS_GRAVITY_MPS2 * (0.98 + 0.24 * strength);
     const maxRise = 2.6 + 4.8 * strength;
     const horizDamp = Math.pow(0.55, dt);
@@ -445,18 +1025,41 @@ export class VoxelDebrisPool {
 
       const pick = Math.random();
       if (pick < 0.42) {
-        p.cr = 0.98; p.cg = 0.42; p.cb = 0.08;
+        p.cr = 2.8; p.cg = 1.05; p.cb = 0.16;
       } else if (pick < 0.72) {
-        p.cr = 0.99; p.cg = 0.72; p.cb = 0.16;
+        p.cr = 3.1; p.cg = 2.05; p.cb = 0.35;
       } else if (pick < 0.90) {
         p.cr = 0.14; p.cg = 0.08; p.cb = 0.07;
       } else {
-        p.cr = 0.92; p.cg = 0.22; p.cb = 0.06;
+        p.cr = 2.4; p.cg = 0.48; p.cb = 0.12;
       }
       this.tmpColor.setRGB(p.cr, p.cg, p.cb);
       this.puffMesh.setColorAt(idx, this.tmpColor);
     }
     if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
+
+    if (this.gpuEnabled) {
+      const sparkCount = Math.min(64, Math.max(6, Math.round(count * 2.5)));
+      for (let i = 0; i < sparkCount; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const spd = 10.0 + Math.random() * 28.0;
+        const hot = Math.random();
+        this.enqueueGpuVoxel(
+          origin.x + (Math.random() - 0.5) * radius * 1.2,
+          origin.y + (Math.random() - 0.3) * radius * 0.9,
+          origin.z + (Math.random() - 0.5) * radius * 1.2,
+          Math.cos(a) * spd,
+          6.0 + Math.random() * 20.0,
+          Math.sin(a) * spd,
+          0.22 + Math.random() * 0.28,
+          2.2 + hot * 0.9,
+          0.7 + hot * 1.2,
+          0.14 + hot * 0.24,
+          0.6 + Math.random() * 1.15,
+          1.2
+        );
+      }
+    }
   }
 
   public burstPurpleEnergy(origin: THREE.Vector3, count: number, radius: number, colorMode: 'purple' | 'blue' | 'red' = 'purple'): void {
@@ -478,23 +1081,53 @@ export class VoxelDebrisPool {
       p.grow = 2.8;
 
       if (colorMode === 'blue') {
-        p.cr = 0.22; p.cg = 0.72 + Math.random() * 0.25; p.cb = 1.0;
+        p.cr = 0.42; p.cg = 1.75 + Math.random() * 0.65; p.cb = 3.0;
       } else if (colorMode === 'red') {
-        p.cr = 1.0; p.cg = 0.2 + Math.random() * 0.25; p.cb = 0.34;
+        p.cr = 3.0; p.cg = 0.45 + Math.random() * 0.55; p.cb = 0.72;
       } else {
         const pick = Math.random();
         if (pick < 0.28) {
-          p.cr = 0.96; p.cg = 0.86; p.cb = 1.0;
+          p.cr = 2.6; p.cg = 2.1; p.cb = 3.2;
         } else if (pick < 0.68) {
-          p.cr = 0.84; p.cg = 0.34; p.cb = 0.96;
+          p.cr = 2.35; p.cg = 0.75; p.cb = 2.95;
         } else {
-          p.cr = 0.48; p.cg = 0.22; p.cb = 0.92;
+          p.cr = 1.35; p.cg = 0.55; p.cb = 2.65;
         }
       }
       this.tmpColor.setRGB(p.cr, p.cg, p.cb);
       this.puffMesh.setColorAt(idx, this.tmpColor);
     }
     if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
+
+    if (this.gpuEnabled) {
+      const sparkCount = Math.min(48, Math.max(3, Math.round(count * 2.0)));
+      for (let i = 0; i < sparkCount; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const spd = 8.0 + Math.random() * 20.0;
+        let linR = 2.1;
+        let linG = 0.75;
+        let linB = 2.8;
+        if (colorMode === 'blue') {
+          linR = 0.35; linG = 1.65; linB = 2.9;
+        } else if (colorMode === 'red') {
+          linR = 2.9; linG = 0.45; linB = 0.68;
+        }
+        this.enqueueGpuVoxel(
+          origin.x + (Math.random() - 0.5) * radius * 1.1,
+          origin.y + (Math.random() - 0.5) * radius * 1.1,
+          origin.z + (Math.random() - 0.5) * radius * 1.1,
+          Math.cos(a) * spd,
+          (Math.random() - 0.25) * spd,
+          Math.sin(a) * spd,
+          0.18 + Math.random() * 0.24,
+          linR,
+          linG,
+          linB,
+          0.45 + Math.random() * 0.8,
+          1.25
+        );
+      }
+    }
   }
 
   private mergeSettledVoxelClusters(): boolean {
@@ -560,22 +1193,29 @@ export class VoxelDebrisPool {
   }
 
   public getActiveVoxelCount(): number {
-    return this.activeVoxCount;
+    return this.gpuEnabled
+      ? Math.min(GPU_MAX_VOXELS, this.gpuActiveApprox + this.pendingSpawnCount)
+      : this.activeVoxCount;
   }
 
   public hasActiveEffects(): boolean {
-    return this.activeVoxCount > 0 || this.activePuffCount > 0 || this.shockwaves.length > 0;
+    const hasVoxels = this.gpuEnabled
+      ? this.gpuActiveApprox > 0 || this.pendingSpawnCount > 0
+      : this.activeVoxCount > 0;
+    return hasVoxels || this.activePuffCount > 0 || this.shockwaves.length > 0;
   }
 
   public spawnShockwave(origin: THREE.Vector3, maxRadius: number, colorHex = 0xffaa44): void {
     const geo = new THREE.RingGeometry(0.76, 1.0, 32);
     geo.rotateX(-Math.PI / 2);
+    const hdrColor = new THREE.Color(colorHex).multiplyScalar(2.2);
     const mat = new THREE.MeshBasicMaterial({
-      color: colorHex,
+      color: hdrColor,
       transparent: true,
       opacity: 0.88,
       side: THREE.DoubleSide,
       depthWrite: false,
+      toneMapped: false,
     });
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.set(origin.x, Math.max(0.4, origin.y + 0.4), origin.z);
@@ -600,120 +1240,165 @@ export class VoxelDebrisPool {
   ): void {
     if (dt <= 0) return;
 
-    let voxDirty = false;
-    if (this.zeroGravityMode) {
-      this.zeroGTime += dt;
-      const zeroDrag = Math.pow(0.52, dt);
-      const tNow = this.zeroGTime;
-      for (let i = this.activeVoxCount - 1; i >= 0; i--) {
-        const v = this.voxels[i];
-        voxDirty = true;
-        v.settled = false;
-        v.vx *= zeroDrag;
-        v.vy *= zeroDrag;
-        v.vz *= zeroDrag;
+    if (this.gpuEnabled) {
+      if (this.pendingSpawnCount > 0) {
+        this.flushGpuSpawns();
+      }
+      if (this.zeroGravityMode) {
+        this.zeroGTime += dt;
+      } else {
+        this.gpuSimTime += dt;
+      }
 
-        const phase = i * 0.73;
-        const driftX = Math.sin(tNow * 0.35 + phase) * 0.85;
-        const driftY = Math.cos(tNow * 0.42 + phase * 1.3) * 0.65;
-        const driftZ = Math.cos(tNow * 0.31 + phase * 0.9) * 0.85;
+      if (this.gpuActiveApprox > 0 && this.renderer && this.computeUpdate) {
+        this.uDt.value = dt;
+        this.uTime.value = this.zeroGravityMode ? this.zeroGTime : this.gpuSimTime;
+        this.uZeroG.value = this.zeroGravityMode ? 1.0 : 0.0;
+        void this.renderer.compute(this.computeUpdate);
+      }
 
-        const rSq = v.px * v.px + v.pz * v.pz;
-        if (rSq > 330 * 330) {
-          v.vx -= v.px * 0.008 * dt;
-          v.vz -= v.pz * 0.008 * dt;
+      // Always clear one-shot / per-step force uniforms after dispatch
+      this.uBlastStrength.value = 0;
+      this.uVortexHeight.value = 0;
+      this.uVortexDt.value = 0;
+      this.uPullStrength.value = 0;
+      this.uPullDt.value = 0;
+      this.uRevGravStrength.value = 0;
+      this.uRevGravDt.value = 0;
+
+      // Periodically reconcile active slot estimate without any GPU readback
+      if (!this.zeroGravityMode && this.gpuActiveApprox > 0) {
+        this.gpuRecountTimer += dt;
+        if (this.gpuRecountTimer >= 0.5) {
+          this.gpuRecountTimer = 0;
+          const now = this.gpuSimTime;
+          const exp = this.gpuSlotExpiry;
+          let alive = 0;
+          for (let i = 0; i < GPU_MAX_VOXELS; i++) {
+            if (exp[i] > now) alive++;
+          }
+          this.gpuActiveApprox = alive;
+          if (alive === 0 && this.gpuVoxMesh) {
+            this.gpuVoxMesh.visible = false;
+          }
         }
-        if (v.py < -115) v.vy += 3.0 * dt;
-        else if (v.py > 235) v.vy -= 3.0 * dt;
-
-        v.px += (v.vx + driftX) * dt;
-        v.py += (v.vy + driftY) * dt;
-        v.pz += (v.vz + driftZ) * dt;
-        v.rx += v.rvx * dt * 0.45;
-        v.ry += v.rvy * dt * 0.45;
-        v.rz += v.rvz * dt * 0.45;
-
-        this.dummy.position.set(v.px, v.py, v.pz);
-        this.dummy.rotation.set(v.rx, v.ry, v.rz);
-        this.dummy.scale.setScalar(v.size);
-        this.dummy.updateMatrix();
-        this.voxMesh.setMatrixAt(i, this.dummy.matrix);
       }
     } else {
-      const airDamp = Math.pow(DEBRIS_AIR_DRAG_PER_SEC, dt);
-
-      for (let i = this.activeVoxCount - 1; i >= 0; i--) {
-        const v = this.voxels[i];
-        v.life += dt;
-        if (v.life >= v.maxLife || v.py < -320) {
-          this.swapRemoveVoxel(i);
+      let voxDirty = false;
+      if (this.zeroGravityMode) {
+        this.zeroGTime += dt;
+        const zeroDrag = Math.pow(0.52, dt);
+        const tNow = this.zeroGTime;
+        for (let i = this.activeVoxCount - 1; i >= 0; i--) {
+          const v = this.voxels[i];
           voxDirty = true;
-          continue;
+          v.settled = false;
+          v.vx *= zeroDrag;
+          v.vy *= zeroDrag;
+          v.vz *= zeroDrag;
+
+          const phase = i * 0.73;
+          const driftX = Math.sin(tNow * 0.35 + phase) * 0.85;
+          const driftY = Math.cos(tNow * 0.42 + phase * 1.3) * 0.65;
+          const driftZ = Math.cos(tNow * 0.31 + phase * 0.9) * 0.85;
+
+          const rSq = v.px * v.px + v.pz * v.pz;
+          if (rSq > 330 * 330) {
+            v.vx -= v.px * 0.008 * dt;
+            v.vz -= v.pz * 0.008 * dt;
+          }
+          if (v.py < -115) v.vy += 3.0 * dt;
+          else if (v.py > 235) v.vy -= 3.0 * dt;
+
+          v.px += (v.vx + driftX) * dt;
+          v.py += (v.vy + driftY) * dt;
+          v.pz += (v.vz + driftZ) * dt;
+          v.rx += v.rvx * dt * 0.45;
+          v.ry += v.rvy * dt * 0.45;
+          v.rz += v.rvz * dt * 0.45;
+
+          this.dummy.position.set(v.px, v.py, v.pz);
+          this.dummy.rotation.set(v.rx, v.ry, v.rz);
+          this.dummy.scale.setScalar(v.size);
+          this.dummy.updateMatrix();
+          this.voxMesh.setMatrixAt(i, this.dummy.matrix);
         }
-        if (v.settled) {
-          if (isSolidWorld && !isSolidWorld(v.px, v.py - v.size * 0.55, v.pz)) {
-            v.settled = false;
-          } else if (v.life < v.maxLife * 0.88) {
+      } else {
+        const airDamp = Math.pow(DEBRIS_AIR_DRAG_PER_SEC, dt);
+
+        for (let i = this.activeVoxCount - 1; i >= 0; i--) {
+          const v = this.voxels[i];
+          v.life += dt;
+          if (v.life >= v.maxLife || v.py < -320) {
+            this.swapRemoveVoxel(i);
+            voxDirty = true;
             continue;
           }
-        }
+          if (v.settled) {
+            if (isSolidWorld && !isSolidWorld(v.px, v.py - v.size * 0.55, v.pz)) {
+              v.settled = false;
+            } else if (v.life < v.maxLife * 0.88) {
+              continue;
+            }
+          }
 
-        voxDirty = true;
-        v.vy -= DEBRIS_GRAVITY_MPS2 * dt;
-        v.vx *= airDamp;
-        v.vz *= airDamp;
-        const nextX = v.px + v.vx * dt;
-        const nextY = v.py + v.vy * dt;
-        const nextZ = v.pz + v.vz * dt;
-        v.rx += v.rvx * dt;
-        v.ry += v.rvy * dt;
-        v.rz += v.rvz * dt;
+          voxDirty = true;
+          v.vy -= DEBRIS_GRAVITY_MPS2 * dt;
+          v.vx *= airDamp;
+          v.vz *= airDamp;
+          const nextX = v.px + v.vx * dt;
+          const nextY = v.py + v.vy * dt;
+          const nextZ = v.pz + v.vz * dt;
+          v.rx += v.rvx * dt;
+          v.ry += v.rvy * dt;
+          v.rz += v.rvz * dt;
 
-        if (isSolidWorld && isSolidWorld(nextX, nextY - v.size * 0.35, nextZ)) {
-          if (isSolidWorld(v.px, nextY - v.size * 0.35, v.pz)) {
-            v.vy = Math.abs(v.vy) > 2.2 ? -v.vy * DEBRIS_FLOOR_BOUNCE : 0;
-            v.vx *= DEBRIS_FLOOR_FRICTION;
-            v.vz *= DEBRIS_FLOOR_FRICTION;
-            v.rvx *= 0.4;
-            v.rvy *= 0.4;
-            v.rvz *= 0.4;
-            v.px = nextX;
-            v.pz = nextZ;
-            if (Math.abs(v.vy) < 1.2 && Math.hypot(v.vx, v.vz) < 1.0) {
-              v.vx = v.vy = v.vz = 0;
-              v.rvx = v.rvy = v.rvz = 0;
-              v.settled = true;
+          if (isSolidWorld && isSolidWorld(nextX, nextY - v.size * 0.35, nextZ)) {
+            if (isSolidWorld(v.px, nextY - v.size * 0.35, v.pz)) {
+              v.vy = Math.abs(v.vy) > 2.2 ? -v.vy * DEBRIS_FLOOR_BOUNCE : 0;
+              v.vx *= DEBRIS_FLOOR_FRICTION;
+              v.vz *= DEBRIS_FLOOR_FRICTION;
+              v.rvx *= 0.4;
+              v.rvy *= 0.4;
+              v.rvz *= 0.4;
+              v.px = nextX;
+              v.pz = nextZ;
+              if (Math.abs(v.vy) < 1.2 && Math.hypot(v.vx, v.vz) < 1.0) {
+                v.vx = v.vy = v.vz = 0;
+                v.rvx = v.rvy = v.rvz = 0;
+                v.settled = true;
+              }
+            } else {
+              v.vx *= -DEBRIS_WALL_BOUNCE;
+              v.vz *= -DEBRIS_WALL_BOUNCE;
+              v.py = nextY;
             }
           } else {
-            v.vx *= -DEBRIS_WALL_BOUNCE;
-            v.vz *= -DEBRIS_WALL_BOUNCE;
+            v.px = nextX;
             v.py = nextY;
+            v.pz = nextZ;
           }
-        } else {
-          v.px = nextX;
-          v.py = nextY;
-          v.pz = nextZ;
+
+          const fade = v.life > v.maxLife * 0.88 ? 1 - (v.life - v.maxLife * 0.88) / (v.maxLife * 0.12) : 1;
+          const sc = Math.max(0.01, v.size * fade);
+          this.dummy.position.set(v.px, v.py, v.pz);
+          this.dummy.rotation.set(v.rx, v.ry, v.rz);
+          this.dummy.scale.set(sc, sc, sc);
+          this.dummy.updateMatrix();
+          this.voxMesh.setMatrixAt(i, this.dummy.matrix);
         }
 
-        const fade = v.life > v.maxLife * 0.88 ? 1 - (v.life - v.maxLife * 0.88) / (v.maxLife * 0.12) : 1;
-        const sc = Math.max(0.01, v.size * fade);
-        this.dummy.position.set(v.px, v.py, v.pz);
-        this.dummy.rotation.set(v.rx, v.ry, v.rz);
-        this.dummy.scale.set(sc, sc, sc);
-        this.dummy.updateMatrix();
-        this.voxMesh.setMatrixAt(i, this.dummy.matrix);
-      }
-
-      this.clampTimer += dt;
-      if (this.clampTimer >= MERGE_INTERVAL_SEC && this.activeVoxCount >= MERGE_CLUSTER_SIZE) {
-        this.clampTimer = 0;
-        if (this.mergeSettledVoxelClusters()) {
-          voxDirty = true;
+        this.clampTimer += dt;
+        if (this.clampTimer >= MERGE_INTERVAL_SEC && this.activeVoxCount >= MERGE_CLUSTER_SIZE) {
+          this.clampTimer = 0;
+          if (this.mergeSettledVoxelClusters()) {
+            voxDirty = true;
+          }
         }
       }
+
+      if (voxDirty) this.voxMesh.instanceMatrix.needsUpdate = true;
     }
-
-    if (voxDirty) this.voxMesh.instanceMatrix.needsUpdate = true;
 
     let puffDirty = false;
     const puffDamp = Math.pow(0.25, dt);
@@ -763,6 +1448,30 @@ export class VoxelDebrisPool {
     this.totalClampedCount = 0;
     this.zeroGravityMode = false;
     this.zeroGTime = 0;
+
+    if (this.gpuEnabled) {
+      this.pendingSpawnCount = 0;
+      this.gpuRingCursor = 0;
+      this.gpuSimTime = 0;
+      this.gpuActiveApprox = 0;
+      this.gpuRecountTimer = 0;
+      this.gpuSlotExpiry.fill(0);
+      this.uZeroG.value = 0;
+      this.uBlastStrength.value = 0;
+      this.uVortexHeight.value = 0;
+      this.uVortexDt.value = 0;
+      this.uPullStrength.value = 0;
+      this.uPullDt.value = 0;
+      this.uRevGravStrength.value = 0;
+      this.uRevGravDt.value = 0;
+      if (this.gpuVoxMesh) {
+        this.gpuVoxMesh.visible = false;
+      }
+      if (this.renderer && this.computeReset) {
+        void this.renderer.compute(this.computeReset);
+      }
+    }
+
     for (let i = 0; i < this.activeVoxCount; i++) {
       this.voxels[i].active = false;
       this.voxels[i].settled = false;
