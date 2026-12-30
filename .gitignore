@@ -11,3 +11,4 @@ vendor/HCMUE-in-3D/
 *.blend1
 __pycache__/
 *.pyc
+trailer/

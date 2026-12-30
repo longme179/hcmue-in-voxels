@@ -1,26 +1,117 @@
-# HCMUE Voxel Sandbox
+<div align="center">
 
-Browser 3D voxel destruction sandbox built with Three.js, TypeScript, and Rapier3D WASM. The scene converts the HCMUE campus (280 An Duong Vuong, District 5, Ho Chi Minh City) and surrounding District 5 blocks (SGU, HCMUS, Le Hong Phong, Everrich, Lam Son, and nearby shophouses) from [HCMUE-in-3D](https://github.com/longme179/HCMUE-in-3D) into a destructible floating voxel island.
+# HCMUE in Voxels
 
-## Features
+**A 6.77M-voxel floating island destruction sandbox of Ho Chi Minh City University of Education (280 An Dương Vương, District 5) — built for the browser with Three.js, TypeScript, and Rapier3D WASM.**
 
-- **2x Voxel World**: 0.38 m voxels for HCMUE buildings with procedural multi-story interior floor slabs and partition walls, 0.54 m voxels for surrounding District 5 buildings, 0.66 m unified urban ground, and 2.0 m rolling grassy island terrain with voxel trees and voxel clouds below the island.
-- **Voxel-to-Voxel Physics**: Greedy-meshed static sub-chunks update Rapier3D compound colliders on carve. Real-time 6-neighbor BFS flood-fill detaches unsupported upper sections into dynamic rigid bodies. Resting single-voxel debris clumps 5-to-1 to keep frame rates stable.
-- **Tools**:
-  - `H` Hand: orbit and pan camera without interacting with voxels (default).
-  - `1` Throw: Breacher charge, Rock, Wrecking Ball, Container Crate, and Bowling Ball with swept voxel piercing.
-  - `2` Meteor: targeted meteor strikes and 12-meteor shower.
-  - `3` Tornado: wandering vortex pulling voxel chunks and debris.
-  - `4` Purple: voxelized Hollow Purple (Blue and Red convergence into an imaginary-mass erasure orb, 100% and 200% modes).
-  - `5` Laser: piercing cutting beam and remote C4 charges.
-  - `6` Incursion: overhead orange-black portal opens ~420 m above the campus, spawning a full-scale 1:1 upside-down voxel clone of the main island that descends linearly with subtle reverse gravity and shatters both islands completely into a permanent zero-G floating debris field until Reset.
-- **Pixel-Art UI**: 9-slice frames and icons exported from Pixelorama (`pipeline/draw_pixel_ui.mjs`), with Sunset lighting and Medium graphics quality enabled by default.
+[![Play Live](https://img.shields.io/badge/PLAY_LIVE-hcmue--in--voxels.vercel.app-f97316?style=for-the-badge&logo=vercel&logoColor=white)](https://hcmue-in-voxels.vercel.app)
+[![Three.js](https://img.shields.io/badge/Three.js-r172-000000?style=for-the-badge&logo=threedotjs&logoColor=white)](https://threejs.org/)
+[![Rapier3D](https://img.shields.io/badge/Rapier3D-WASM_Physics-e11d48?style=for-the-badge&logo=webassembly&logoColor=white)](https://rapier.rs/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178c6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 
-## Commands
+<br />
+
+<a href="https://hcmue-in-voxels.vercel.app">
+  <img src="docs/demo_hero.jpg" alt="HCMUE in Voxels — Floating Voxel Island at Golden Hour" width="100%" />
+</a>
+
+<sub><i>Full floating voxel island of HCMUE & surrounding District 5 blocks hovering above voxel clouds in golden-hour sunset lighting.</i></sub>
+
+</div>
+
+---
+
+## Showcase
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/demo_campus.jpg" alt="HCMUE Campus 2x High-Res Voxels" width="100%" />
+      <br />
+      <b>2× High-Resolution Voxel Campus</b><br />
+      <sub>0.38 m voxels for HCMUE (Front Gate, Blocks A–K, Library G, Gym, Courtyard) with procedural multi-story interior floor slabs and partition walls.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/demo_purple.jpg" alt="Hollow Purple 200% Voxel Erasure" width="100%" />
+      <br />
+      <b>Hollow Purple (100% / 200%)</b><br />
+      <sub>Blue &amp; Red converge into a voxelized imaginary-mass orb that carves clean glowing erasure tunnels straight through entire campus wings.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/demo_destruction.jpg" alt="Teardown-Style Voxel Physics & Meteor Shower" width="100%" />
+      <br />
+      <b>Teardown-Style Structural Collapse</b><br />
+      <sub>Real-time 6-neighbor BFS flood-fill detaches unsupported upper stories into falling Rapier3D rigid-body chunks and cascading voxel rubble.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/demo_incursion.jpg" alt="Multiversal Incursion Event" width="100%" />
+      <br />
+      <b>Multiversal Incursion</b><br />
+      <sub>An overhead burnt-orange &amp; void-black portal opens 420 m above campus, dropping a full-scale 1:1 upside-down voxel clone of the island with reverse gravity until both worlds shatter into zero-G ruins.</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Destruction Arsenal & Controls
+
+| Key | Tool | What It Does |
+| :---: | :--- | :--- |
+| **`H`** | **Hand** *(Default)* | Pure orbit & pan camera without accidentally carving or firing at the campus. |
+| **`1`** | **Throw** | Fire physics projectiles with swept voxel piercing: **Breacher**, **Rock**, **Wrecking Ball**, **Container Crate**, and **Bowling Ball**. |
+| **`2`** | **Meteor** | Call targeted fiery meteor impacts or unleash **Shower ×12** across the island. |
+| **`3`** | **Tornado** | Spawn wandering voxel-tearing vortices that rip chunks and debris skyward. |
+| **`4`** | **Purple** | Cast voxelized **Hollow Purple** (`100%` or `200%` mode) to erase everything along its path. |
+| **`5`** | **Laser & C4** | Slice buildings in half with a piercing orbital beam, or plant remote **C4** charges and detonate them simultaneously. |
+| **`6`** | **Incursion** | Trigger a full-scale multiversal **Incursion** — overhead portal, descending inverted island, subtle anti-gravity, and total zero-G annihilation. |
+
+### Camera, Time & Environment
+
+- **Orbit / Fly (`V`)**: Switch between Orbit camera (drag to orbit, right-drag to pan, scroll to zoom) and Free-Fly drone mode (`WASD` + right-mouse look).
+- **Campus Presets**: Jump straight to **Island**, **Block A**, **Library G**, **Hall B**, **Block C**, **Gym**, or **Underside**.
+- **Time Scale**: Pause (`P`), `0.2×`, `0.5×`, or `1×` real-time physics for slow-motion collapses.
+- **Lighting & Quality**: Toggle **Day / Sunset / Night** skies and **Low / Medium / High** shadow presets inside the Pixelorama-designed settings menu.
+- **Instant Rebuild (`R`)**: Reset the entire 6.77M-voxel island cleanly at any time.
+
+---
+
+## Under the Hood
+
+- **6,775,132 Solid Voxels in a 7.5 MB Binary**: Run-length encoded (`public/assets/hcmue_voxels.bin` + `voxel_manifest.json`) across **214 voxel shapes**:
+  - `0.38 m` campus buildings (HCMUE Blocks A, B, C, H, I, J, K, Hall D, Library G, Gym, Thực Hành High School, Front Gate, trees & fixtures)
+  - `0.54 m` neighboring District 5 blocks (SGU, HCMUS, Lê Hồng Phong, Everrich, surrounding shophouses)
+  - `0.66 m` unified urban ground & `2.0 m` sculpted grassy floating island crust + voxel clouds below
+- **Greedy Meshing & Dirty Sub-Chunks**: Each carved region remeshes only affected sub-chunks via `VoxelGreedyMesher.ts` and updates Rapier3D compound colliders incrementally.
+- **Real-Time Structural Connectivity**: `VoxelConnectivity.ts` runs 6-neighbor BFS flood-fill after impacts so severed towers and roof overhangs detach as dynamic rigid bodies with voxel-to-voxel collisions.
+- **Debris Clumping for Smooth FPS**: `VoxelDebrisPool.ts` renders thousands of instanced debris voxels and automatically clumps 5 closely resting voxels into 1 to sustain smooth frame rates during massive collapses.
+- **Hand-Crafted Pixel-Art HUD**: Custom 9-slice panels and icons authored via Pixelorama (`pipeline/draw_pixel_ui.mjs`).
+
+---
+
+## Run Locally
 
 ```bash
+git clone https://github.com/longme179/hcmue-in-voxels.git
+cd hcmue-in-voxels
 npm install
-npm run dev      # Start Vite dev server at http://localhost:5173
-npm run build    # Type-check and build into dist/
-npm run assets   # Re-bake voxel island from vendor/HCMUE-in-3D in Blender
+npm run dev      # Local dev server at http://localhost:5173
 ```
+
+### Build & Asset Pipeline
+
+```bash
+npm run typecheck  # TypeScript check
+npm run build      # Production bundle -> dist/
+npm run preview    # Preview production build locally
+npm run assets     # Re-bake 2x voxel island from vendor/HCMUE-in-3D in Blender
+```
+
+---
+
+## Credits
+
+- 3D campus and District 5 source geometry converted from **[longme179/HCMUE-in-3D](https://github.com/longme179/HCMUE-in-3D)**.
+- Built with [Three.js](https://threejs.org/), [Rapier3D](https://rapier.rs/), [Vite](https://vite.dev/), and [Pixelorama](https://orama-interactive.itch.io/pixelorama).
