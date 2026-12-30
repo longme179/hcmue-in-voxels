@@ -93,6 +93,80 @@ const GPU_MAX_VOXELS = 32768;
 const GPU_MAX_VOXELS_MASK = GPU_MAX_VOXELS - 1;
 const GPU_SPAWN_BATCH = 1024;
 
+const TRIG_SIZE = 4096;
+const TRIG_MASK = TRIG_SIZE - 1;
+const TRIG_QUARTER = TRIG_SIZE >> 2;
+const TRIG_SCALE = TRIG_SIZE / (Math.PI * 2);
+const TRIG_SIN = new Float32Array(TRIG_SIZE);
+for (let i = 0; i < TRIG_SIZE; i++) {
+  TRIG_SIN[i] = Math.sin((i / TRIG_SIZE) * Math.PI * 2);
+}
+TRIG_SIN[0] = 0;
+TRIG_SIN[TRIG_QUARTER] = 1;
+TRIG_SIN[TRIG_QUARTER * 2] = 0;
+TRIG_SIN[TRIG_QUARTER * 3] = -1;
+
+function writeEulerScalePos(
+  arr: Float32Array | (ArrayLike<number> & { [index: number]: number }),
+  offset: number,
+  px: number,
+  py: number,
+  pz: number,
+  rx: number,
+  ry: number,
+  rz: number,
+  s: number
+): void {
+  const ix = (rx * TRIG_SCALE) | 0;
+  const iy = (ry * TRIG_SCALE) | 0;
+  const iz = (rz * TRIG_SCALE) | 0;
+
+  const a = TRIG_SIN[(ix + TRIG_QUARTER) & TRIG_MASK];
+  const b = TRIG_SIN[ix & TRIG_MASK];
+  const c = TRIG_SIN[(iy + TRIG_QUARTER) & TRIG_MASK];
+  const d = TRIG_SIN[iy & TRIG_MASK];
+  const e = TRIG_SIN[(iz + TRIG_QUARTER) & TRIG_MASK];
+  const f = TRIG_SIN[iz & TRIG_MASK];
+
+  const ae = a * e;
+  const af = a * f;
+  const be = b * e;
+  const bf = b * f;
+  const cs = c * s;
+
+  arr[offset] = cs * e;
+  arr[offset + 1] = (af + be * d) * s;
+  arr[offset + 2] = (bf - ae * d) * s;
+  arr[offset + 3] = 0;
+
+  arr[offset + 4] = -cs * f;
+  arr[offset + 5] = (ae - bf * d) * s;
+  arr[offset + 6] = (be + af * d) * s;
+  arr[offset + 7] = 0;
+
+  arr[offset + 8] = d * s;
+  arr[offset + 9] = -b * cs;
+  arr[offset + 10] = a * cs;
+  arr[offset + 11] = 0;
+
+  arr[offset + 12] = px;
+  arr[offset + 13] = py;
+  arr[offset + 14] = pz;
+  arr[offset + 15] = 1;
+}
+
+function markBufferRange(attr: THREE.BufferAttribute, count: number): void {
+  if (count <= 0) return;
+  const ranges = attr.updateRanges;
+  if (ranges.length === 1 && ranges[0].start === 0) {
+    ranges[0].count = count;
+  } else {
+    attr.clearUpdateRanges();
+    attr.addUpdateRange(0, count);
+  }
+  attr.needsUpdate = true;
+}
+
 export class VoxelDebrisPool {
   private readonly maxVoxels = 6500;
   private readonly maxPuffs = 360;
@@ -110,11 +184,9 @@ export class VoxelDebrisPool {
   private scorchGeo: THREE.CircleGeometry;
   private scorchMat: THREE.MeshBasicMaterial;
 
-  private dummy = new THREE.Object3D();
   private tmpColor = new THREE.Color();
-  private tmpMat = new THREE.Matrix4();
-  private zeroMat = new THREE.Matrix4().makeScale(0, 0, 0);
 
+  private frameTick = 0;
   private clampTimer = 0;
   private clampBuckets = new Map<number, number[]>();
   public totalClampedCount = 0;
@@ -186,6 +258,7 @@ export class VoxelDebrisPool {
     this.voxMesh.castShadow = false;
     this.voxMesh.receiveShadow = true;
     this.voxMesh.count = 0;
+    const voxMatArr = this.voxMesh.instanceMatrix.array as Float32Array;
     for (let i = 0; i < this.maxVoxels; i++) {
       this.voxels.push({
         active: false,
@@ -199,11 +272,19 @@ export class VoxelDebrisPool {
         maxLife: 1,
         cr: 180, cg: 176, cb: 164,
       });
-      this.voxMesh.setMatrixAt(i, this.zeroMat);
-      this.voxMesh.setColorAt(i, new THREE.Color(0xb8b0a4));
+      voxMatArr[i * 16 + 15] = 1;
+    }
+    this.tmpColor.setHex(0xb8b0a4);
+    this.voxMesh.setColorAt(0, this.tmpColor);
+    const voxColArr = this.voxMesh.instanceColor!.array as Float32Array;
+    for (let i = 1; i < this.maxVoxels; i++) {
+      const o = i * 3;
+      voxColArr[o] = this.tmpColor.r;
+      voxColArr[o + 1] = this.tmpColor.g;
+      voxColArr[o + 2] = this.tmpColor.b;
     }
     this.voxMesh.instanceMatrix.needsUpdate = true;
-    if (this.voxMesh.instanceColor) this.voxMesh.instanceColor.needsUpdate = true;
+    this.voxMesh.instanceColor!.needsUpdate = true;
     scene.add(this.voxMesh);
 
     const puffGeo = new THREE.BoxGeometry(1, 1, 1);
@@ -217,6 +298,7 @@ export class VoxelDebrisPool {
     this.puffMesh = new THREE.InstancedMesh(puffGeo, puffMat, this.maxPuffs);
     this.puffMesh.frustumCulled = false;
     this.puffMesh.count = 0;
+    const puffMatArr = this.puffMesh.instanceMatrix.array as Float32Array;
     for (let i = 0; i < this.maxPuffs; i++) {
       this.puffs.push({
         active: false,
@@ -228,11 +310,19 @@ export class VoxelDebrisPool {
         maxLife: 1,
         cr: 0.8, cg: 0.78, cb: 0.75,
       });
-      this.puffMesh.setMatrixAt(i, this.zeroMat);
-      this.puffMesh.setColorAt(i, new THREE.Color(0xcfc8be));
+      puffMatArr[i * 16 + 15] = 1;
+    }
+    this.tmpColor.setHex(0xcfc8be);
+    this.puffMesh.setColorAt(0, this.tmpColor);
+    const puffColArr = this.puffMesh.instanceColor!.array as Float32Array;
+    for (let i = 1; i < this.maxPuffs; i++) {
+      const o = i * 3;
+      puffColArr[o] = this.tmpColor.r;
+      puffColArr[o + 1] = this.tmpColor.g;
+      puffColArr[o + 2] = this.tmpColor.b;
     }
     this.puffMesh.instanceMatrix.needsUpdate = true;
-    if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
+    this.puffMesh.instanceColor!.needsUpdate = true;
     scene.add(this.puffMesh);
 
     this.scorchGeo = new THREE.CircleGeometry(1, 24);
@@ -683,11 +773,18 @@ export class VoxelDebrisPool {
       const b = this.voxels[last];
       this.voxels[idx] = b;
       this.voxels[last] = a;
-      this.voxMesh.getMatrixAt(last, this.tmpMat);
-      this.voxMesh.setMatrixAt(idx, this.tmpMat);
-      this.tmpColor.setRGB(b.cr / 255, b.cg / 255, b.cb / 255, THREE.SRGBColorSpace);
-      this.voxMesh.setColorAt(idx, this.tmpColor);
-      if (this.voxMesh.instanceColor) this.voxMesh.instanceColor.needsUpdate = true;
+      const matArr = this.voxMesh.instanceMatrix.array as Float32Array;
+      matArr.copyWithin(idx * 16, last * 16, last * 16 + 16);
+      const colAttr = this.voxMesh.instanceColor;
+      if (colAttr) {
+        const colArr = colAttr.array as Float32Array;
+        const dst = idx * 3;
+        const src = last * 3;
+        colArr[dst] = colArr[src];
+        colArr[dst + 1] = colArr[src + 1];
+        colArr[dst + 2] = colArr[src + 2];
+        markBufferRange(colAttr, last * 3);
+      }
     }
     this.voxels[last].active = false;
     this.voxels[last].settled = false;
@@ -702,11 +799,18 @@ export class VoxelDebrisPool {
       const b = this.puffs[last];
       this.puffs[idx] = b;
       this.puffs[last] = a;
-      this.puffMesh.getMatrixAt(last, this.tmpMat);
-      this.puffMesh.setMatrixAt(idx, this.tmpMat);
-      this.tmpColor.setRGB(b.cr, b.cg, b.cb);
-      this.puffMesh.setColorAt(idx, this.tmpColor);
-      if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
+      const matArr = this.puffMesh.instanceMatrix.array as Float32Array;
+      matArr.copyWithin(idx * 16, last * 16, last * 16 + 16);
+      const colAttr = this.puffMesh.instanceColor;
+      if (colAttr) {
+        const colArr = colAttr.array as Float32Array;
+        const dst = idx * 3;
+        const src = last * 3;
+        colArr[dst] = colArr[src];
+        colArr[dst + 1] = colArr[src + 1];
+        colArr[dst + 2] = colArr[src + 2];
+        markBufferRange(colAttr, last * 3);
+      }
     }
     this.puffs[last].active = false;
     this.activePuffCount = last;
@@ -769,16 +873,25 @@ export class VoxelDebrisPool {
     v.cg = g;
     v.cb = b;
 
-    this.dummy.position.set(wx, wy, wz);
-    this.dummy.rotation.set(v.rx, v.ry, v.rz);
-    this.dummy.scale.setScalar(v.size);
-    this.dummy.updateMatrix();
-    this.voxMesh.setMatrixAt(idx, this.dummy.matrix);
-    this.voxMesh.instanceMatrix.needsUpdate = true;
+    writeEulerScalePos(
+      this.voxMesh.instanceMatrix.array as Float32Array,
+      idx * 16,
+      wx, wy, wz,
+      v.rx, v.ry, v.rz,
+      v.size
+    );
+    markBufferRange(this.voxMesh.instanceMatrix, this.activeVoxCount * 16);
 
-    this.tmpColor.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
-    this.voxMesh.setColorAt(idx, this.tmpColor);
-    if (this.voxMesh.instanceColor) this.voxMesh.instanceColor.needsUpdate = true;
+    const colAttr = this.voxMesh.instanceColor;
+    if (colAttr) {
+      this.tmpColor.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
+      const colArr = colAttr.array as Float32Array;
+      const co = idx * 3;
+      colArr[co] = this.tmpColor.r;
+      colArr[co + 1] = this.tmpColor.g;
+      colArr[co + 2] = this.tmpColor.b;
+      markBufferRange(colAttr, this.activeVoxCount * 3);
+    }
   }
 
   public blastVoxels(cx: number, cy: number, cz: number, radius: number, strength: number): void {
@@ -820,13 +933,16 @@ export class VoxelDebrisPool {
       return;
     }
 
+    const rSq = radius * radius;
     for (let i = 0; i < this.activeVoxCount; i++) {
       const v = this.voxels[i];
+      const relY = v.py - cy;
+      if (relY < -10 || relY > height) continue;
       const dx = cx - v.px;
       const dz = cz - v.pz;
-      const d = Math.hypot(dx, dz);
-      const relY = v.py - cy;
-      if (d > radius || relY < -10 || relY > height) continue;
+      const dSq = dx * dx + dz * dz;
+      if (dSq > rSq) continue;
+      const d = Math.sqrt(dSq);
       const fall = 1 - d / radius;
       const nx = d > 0.2 ? dx / d : 0;
       const nz = d > 0.2 ? dz / d : 0;
@@ -874,6 +990,8 @@ export class VoxelDebrisPool {
   }
 
   public burstSmokeFire(origin: THREE.Vector3, count: number, radius: number, fireRatio = 0.45): void {
+    const puffColAttr = this.puffMesh.instanceColor;
+    const puffColArr = puffColAttr ? (puffColAttr.array as Float32Array) : null;
     for (let i = 0; i < count; i++) {
       const idx = this.allocatePuffSlot();
       const p = this.puffs[idx];
@@ -902,10 +1020,14 @@ export class VoxelDebrisPool {
         p.cg = g;
         p.cb = g * 0.96;
       }
-      this.tmpColor.setRGB(p.cr, p.cg, p.cb);
-      this.puffMesh.setColorAt(idx, this.tmpColor);
+      if (puffColArr) {
+        const co = idx * 3;
+        puffColArr[co] = p.cr;
+        puffColArr[co + 1] = p.cg;
+        puffColArr[co + 2] = p.cb;
+      }
     }
-    if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
+    if (puffColAttr && count > 0) markBufferRange(puffColAttr, this.activePuffCount * 3);
 
     // Emit incandescent HDR GPU ember sparks into the 32,768-slot WebGPU compute pool
     if (this.gpuEnabled && fireRatio > 0.15) {
@@ -1006,6 +1128,8 @@ export class VoxelDebrisPool {
   }
 
   public burstIncursionEnergy(origin: THREE.Vector3, count: number, radius: number): void {
+    const puffColAttr = this.puffMesh.instanceColor;
+    const puffColArr = puffColAttr ? (puffColAttr.array as Float32Array) : null;
     for (let i = 0; i < count; i++) {
       const idx = this.allocatePuffSlot();
       const p = this.puffs[idx];
@@ -1033,10 +1157,14 @@ export class VoxelDebrisPool {
       } else {
         p.cr = 2.4; p.cg = 0.48; p.cb = 0.12;
       }
-      this.tmpColor.setRGB(p.cr, p.cg, p.cb);
-      this.puffMesh.setColorAt(idx, this.tmpColor);
+      if (puffColArr) {
+        const co = idx * 3;
+        puffColArr[co] = p.cr;
+        puffColArr[co + 1] = p.cg;
+        puffColArr[co + 2] = p.cb;
+      }
     }
-    if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
+    if (puffColAttr && count > 0) markBufferRange(puffColAttr, this.activePuffCount * 3);
 
     if (this.gpuEnabled) {
       const sparkCount = Math.min(64, Math.max(6, Math.round(count * 2.5)));
@@ -1063,6 +1191,8 @@ export class VoxelDebrisPool {
   }
 
   public burstPurpleEnergy(origin: THREE.Vector3, count: number, radius: number, colorMode: 'purple' | 'blue' | 'red' = 'purple'): void {
+    const puffColAttr = this.puffMesh.instanceColor;
+    const puffColArr = puffColAttr ? (puffColAttr.array as Float32Array) : null;
     for (let i = 0; i < count; i++) {
       const idx = this.allocatePuffSlot();
       const p = this.puffs[idx];
@@ -1094,10 +1224,14 @@ export class VoxelDebrisPool {
           p.cr = 1.35; p.cg = 0.55; p.cb = 2.65;
         }
       }
-      this.tmpColor.setRGB(p.cr, p.cg, p.cb);
-      this.puffMesh.setColorAt(idx, this.tmpColor);
+      if (puffColArr) {
+        const co = idx * 3;
+        puffColArr[co] = p.cr;
+        puffColArr[co + 1] = p.cg;
+        puffColArr[co + 2] = p.cb;
+      }
     }
-    if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
+    if (puffColAttr && count > 0) markBufferRange(puffColAttr, this.activePuffCount * 3);
 
     if (this.gpuEnabled) {
       const sparkCount = Math.min(48, Math.max(3, Math.round(count * 2.0)));
@@ -1151,6 +1285,7 @@ export class VoxelDebrisPool {
 
     const victims: number[] = [];
     const invCluster = 1 / MERGE_CLUSTER_SIZE;
+    const voxMatArr = this.voxMesh.instanceMatrix.array as Float32Array;
     for (const list of this.clampBuckets.values()) {
       if (list.length < MERGE_CLUSTER_SIZE) continue;
       for (let k = 0; k + MERGE_CLUSTER_SIZE - 1 < list.length; k += MERGE_CLUSTER_SIZE) {
@@ -1176,11 +1311,13 @@ export class VoxelDebrisPool {
         vS.size = Math.min(1.32, vS.size * 1.22);
         vS.life = Math.min(vS.life, vS.maxLife * 0.45);
 
-        this.dummy.position.set(vS.px, vS.py, vS.pz);
-        this.dummy.rotation.set(vS.rx, vS.ry, vS.rz);
-        this.dummy.scale.set(vS.size, vS.size, vS.size);
-        this.dummy.updateMatrix();
-        this.voxMesh.setMatrixAt(sIdx, this.dummy.matrix);
+        writeEulerScalePos(
+          voxMatArr,
+          sIdx * 16,
+          vS.px, vS.py, vS.pz,
+          vS.rx, vS.ry, vS.rz,
+          vS.size
+        );
       }
     }
 
@@ -1244,51 +1381,65 @@ export class VoxelDebrisPool {
       if (this.pendingSpawnCount > 0) {
         this.flushGpuSpawns();
       }
-      if (this.zeroGravityMode) {
-        this.zeroGTime += dt;
-      } else {
-        this.gpuSimTime += dt;
-      }
 
-      if (this.gpuActiveApprox > 0 && this.renderer && this.computeUpdate) {
-        this.uDt.value = dt;
-        this.uTime.value = this.zeroGravityMode ? this.zeroGTime : this.gpuSimTime;
-        this.uZeroG.value = this.zeroGravityMode ? 1.0 : 0.0;
-        void this.renderer.compute(this.computeUpdate);
-      }
+      const hasPendingForce =
+        this.uBlastStrength.value > 0 ||
+        this.uVortexHeight.value > 0 ||
+        this.uPullStrength.value > 0 ||
+        this.uRevGravStrength.value > 0;
 
-      // Always clear one-shot / per-step force uniforms after dispatch
-      this.uBlastStrength.value = 0;
-      this.uVortexHeight.value = 0;
-      this.uVortexDt.value = 0;
-      this.uPullStrength.value = 0;
-      this.uPullDt.value = 0;
-      this.uRevGravStrength.value = 0;
-      this.uRevGravDt.value = 0;
+      if (this.gpuActiveApprox > 0 || hasPendingForce) {
+        if (this.zeroGravityMode) {
+          this.zeroGTime += dt;
+        } else {
+          this.gpuSimTime += dt;
+        }
 
-      // Periodically reconcile active slot estimate without any GPU readback
-      if (!this.zeroGravityMode && this.gpuActiveApprox > 0) {
-        this.gpuRecountTimer += dt;
-        if (this.gpuRecountTimer >= 0.5) {
-          this.gpuRecountTimer = 0;
-          const now = this.gpuSimTime;
-          const exp = this.gpuSlotExpiry;
-          let alive = 0;
-          for (let i = 0; i < GPU_MAX_VOXELS; i++) {
-            if (exp[i] > now) alive++;
-          }
-          this.gpuActiveApprox = alive;
-          if (alive === 0 && this.gpuVoxMesh) {
-            this.gpuVoxMesh.visible = false;
+        if (this.renderer && this.computeUpdate) {
+          this.uDt.value = dt;
+          this.uTime.value = this.zeroGravityMode ? this.zeroGTime : this.gpuSimTime;
+          this.uZeroG.value = this.zeroGravityMode ? 1.0 : 0.0;
+          void this.renderer.compute(this.computeUpdate);
+        }
+
+        if (hasPendingForce) {
+          this.uBlastStrength.value = 0;
+          this.uVortexHeight.value = 0;
+          this.uVortexDt.value = 0;
+          this.uPullStrength.value = 0;
+          this.uPullDt.value = 0;
+          this.uRevGravStrength.value = 0;
+          this.uRevGravDt.value = 0;
+        }
+
+        if (!this.zeroGravityMode && this.gpuActiveApprox > 0) {
+          this.gpuRecountTimer += dt;
+          if (this.gpuRecountTimer >= 0.5) {
+            this.gpuRecountTimer = 0;
+            const now = this.gpuSimTime;
+            const exp = this.gpuSlotExpiry;
+            let alive = 0;
+            for (let i = 0; i < GPU_MAX_VOXELS; i++) {
+              if (exp[i] > now) alive++;
+            }
+            this.gpuActiveApprox = alive;
+            if (alive === 0 && this.gpuVoxMesh) {
+              this.gpuVoxMesh.visible = false;
+            }
           }
         }
       }
-    } else {
+    } else if (this.activeVoxCount > 0) {
       let voxDirty = false;
+      const voxMatArr = this.voxMesh.instanceMatrix.array as Float32Array;
       if (this.zeroGravityMode) {
         this.zeroGTime += dt;
         const zeroDrag = Math.pow(0.52, dt);
         const tNow = this.zeroGTime;
+        const tX = tNow * 0.35;
+        const tY = tNow * 0.42;
+        const tZ = tNow * 0.31;
+        const rotScale = dt * 0.45;
         for (let i = this.activeVoxCount - 1; i >= 0; i--) {
           const v = this.voxels[i];
           voxDirty = true;
@@ -1298,9 +1449,9 @@ export class VoxelDebrisPool {
           v.vz *= zeroDrag;
 
           const phase = i * 0.73;
-          const driftX = Math.sin(tNow * 0.35 + phase) * 0.85;
-          const driftY = Math.cos(tNow * 0.42 + phase * 1.3) * 0.65;
-          const driftZ = Math.cos(tNow * 0.31 + phase * 0.9) * 0.85;
+          const driftX = TRIG_SIN[((tX + phase) * TRIG_SCALE) & TRIG_MASK] * 0.85;
+          const driftY = TRIG_SIN[(((tY + phase * 1.3) * TRIG_SCALE) + TRIG_QUARTER) & TRIG_MASK] * 0.65;
+          const driftZ = TRIG_SIN[(((tZ + phase * 0.9) * TRIG_SCALE) + TRIG_QUARTER) & TRIG_MASK] * 0.85;
 
           const rSq = v.px * v.px + v.pz * v.pz;
           if (rSq > 330 * 330) {
@@ -1313,79 +1464,104 @@ export class VoxelDebrisPool {
           v.px += (v.vx + driftX) * dt;
           v.py += (v.vy + driftY) * dt;
           v.pz += (v.vz + driftZ) * dt;
-          v.rx += v.rvx * dt * 0.45;
-          v.ry += v.rvy * dt * 0.45;
-          v.rz += v.rvz * dt * 0.45;
+          v.rx += v.rvx * rotScale;
+          v.ry += v.rvy * rotScale;
+          v.rz += v.rvz * rotScale;
 
-          this.dummy.position.set(v.px, v.py, v.pz);
-          this.dummy.rotation.set(v.rx, v.ry, v.rz);
-          this.dummy.scale.setScalar(v.size);
-          this.dummy.updateMatrix();
-          this.voxMesh.setMatrixAt(i, this.dummy.matrix);
+          writeEulerScalePos(voxMatArr, i * 16, v.px, v.py, v.pz, v.rx, v.ry, v.rz, v.size);
         }
       } else {
+        const frameTick = this.frameTick++;
         const airDamp = Math.pow(DEBRIS_AIR_DRAG_PER_SEC, dt);
+        const gravDt = DEBRIS_GRAVITY_MPS2 * dt;
 
         for (let i = this.activeVoxCount - 1; i >= 0; i--) {
           const v = this.voxels[i];
-          v.life += dt;
-          if (v.life >= v.maxLife || v.py < -320) {
+          const life = v.life + dt;
+          v.life = life;
+          const maxLife = v.maxLife;
+          let py = v.py;
+          if (life >= maxLife || py < -320) {
             this.swapRemoveVoxel(i);
             voxDirty = true;
             continue;
           }
+          const size = v.size;
           if (v.settled) {
-            if (isSolidWorld && !isSolidWorld(v.px, v.py - v.size * 0.55, v.pz)) {
+            if (
+              isSolidWorld &&
+              ((i + frameTick) & 7) === 0 &&
+              !isSolidWorld(v.px, py - size * 0.55, v.pz)
+            ) {
               v.settled = false;
-            } else if (v.life < v.maxLife * 0.88) {
+            } else {
+              const fadeStart = maxLife * 0.88;
+              if (life < fadeStart) {
+                continue;
+              }
+              voxDirty = true;
+              const fade = 1 - (life - fadeStart) / (maxLife * 0.12);
+              const sc = Math.max(0.01, size * fade);
+              writeEulerScalePos(voxMatArr, i * 16, v.px, py, v.pz, v.rx, v.ry, v.rz, sc);
               continue;
             }
           }
 
           voxDirty = true;
-          v.vy -= DEBRIS_GRAVITY_MPS2 * dt;
-          v.vx *= airDamp;
-          v.vz *= airDamp;
-          const nextX = v.px + v.vx * dt;
-          const nextY = v.py + v.vy * dt;
-          const nextZ = v.pz + v.vz * dt;
-          v.rx += v.rvx * dt;
-          v.ry += v.rvy * dt;
-          v.rz += v.rvz * dt;
+          let px = v.px;
+          let pz = v.pz;
+          let vx = v.vx * airDamp;
+          let vy = v.vy - gravDt;
+          let vz = v.vz * airDamp;
+          const nextX = px + vx * dt;
+          const nextY = py + vy * dt;
+          const nextZ = pz + vz * dt;
+          const rx = v.rx + v.rvx * dt;
+          const ry = v.ry + v.rvy * dt;
+          const rz = v.rz + v.rvz * dt;
+          v.rx = rx;
+          v.ry = ry;
+          v.rz = rz;
 
-          if (isSolidWorld && isSolidWorld(nextX, nextY - v.size * 0.35, nextZ)) {
-            if (isSolidWorld(v.px, nextY - v.size * 0.35, v.pz)) {
-              v.vy = Math.abs(v.vy) > 2.2 ? -v.vy * DEBRIS_FLOOR_BOUNCE : 0;
-              v.vx *= DEBRIS_FLOOR_FRICTION;
-              v.vz *= DEBRIS_FLOOR_FRICTION;
-              v.rvx *= 0.4;
-              v.rvy *= 0.4;
-              v.rvz *= 0.4;
-              v.px = nextX;
-              v.pz = nextZ;
-              if (Math.abs(v.vy) < 1.2 && Math.hypot(v.vx, v.vz) < 1.0) {
-                v.vx = v.vy = v.vz = 0;
+          const footY = nextY - size * 0.35;
+          if (isSolidWorld && isSolidWorld(nextX, footY, nextZ)) {
+            if (isSolidWorld(px, footY, pz)) {
+              vy = Math.abs(vy) > 2.2 ? -vy * DEBRIS_FLOOR_BOUNCE : 0;
+              vx *= DEBRIS_FLOOR_FRICTION;
+              vz *= DEBRIS_FLOOR_FRICTION;
+              px = nextX;
+              pz = nextZ;
+              if (Math.abs(vy) < 1.2 && vx * vx + vz * vz < 1.0) {
+                vx = vy = vz = 0;
                 v.rvx = v.rvy = v.rvz = 0;
                 v.settled = true;
+              } else {
+                v.rvx *= 0.4;
+                v.rvy *= 0.4;
+                v.rvz *= 0.4;
               }
             } else {
-              v.vx *= -DEBRIS_WALL_BOUNCE;
-              v.vz *= -DEBRIS_WALL_BOUNCE;
-              v.py = nextY;
+              vx *= -DEBRIS_WALL_BOUNCE;
+              vz *= -DEBRIS_WALL_BOUNCE;
+              py = nextY;
             }
           } else {
-            v.px = nextX;
-            v.py = nextY;
-            v.pz = nextZ;
+            px = nextX;
+            py = nextY;
+            pz = nextZ;
           }
 
-          const fade = v.life > v.maxLife * 0.88 ? 1 - (v.life - v.maxLife * 0.88) / (v.maxLife * 0.12) : 1;
-          const sc = Math.max(0.01, v.size * fade);
-          this.dummy.position.set(v.px, v.py, v.pz);
-          this.dummy.rotation.set(v.rx, v.ry, v.rz);
-          this.dummy.scale.set(sc, sc, sc);
-          this.dummy.updateMatrix();
-          this.voxMesh.setMatrixAt(i, this.dummy.matrix);
+          v.px = px;
+          v.py = py;
+          v.pz = pz;
+          v.vx = vx;
+          v.vy = vy;
+          v.vz = vz;
+
+          const fadeStart = maxLife * 0.88;
+          const fade = life > fadeStart ? 1 - (life - fadeStart) / (maxLife * 0.12) : 1;
+          const sc = Math.max(0.01, size * fade);
+          writeEulerScalePos(voxMatArr, i * 16, px, py, pz, rx, ry, rz, sc);
         }
 
         this.clampTimer += dt;
@@ -1397,34 +1573,37 @@ export class VoxelDebrisPool {
         }
       }
 
-      if (voxDirty) this.voxMesh.instanceMatrix.needsUpdate = true;
+      if (voxDirty && this.activeVoxCount > 0) {
+        markBufferRange(this.voxMesh.instanceMatrix, this.activeVoxCount * 16);
+      }
     }
 
-    let puffDirty = false;
-    const puffDamp = Math.pow(0.25, dt);
-    for (let i = this.activePuffCount - 1; i >= 0; i--) {
-      const p = this.puffs[i];
-      puffDirty = true;
-      p.life += dt;
-      if (p.life >= p.maxLife) {
-        this.swapRemovePuff(i);
-        continue;
+    if (this.activePuffCount > 0) {
+      let puffDirty = false;
+      const puffDamp = Math.pow(0.25, dt);
+      const puffMatArr = this.puffMesh.instanceMatrix.array as Float32Array;
+      for (let i = this.activePuffCount - 1; i >= 0; i--) {
+        const p = this.puffs[i];
+        puffDirty = true;
+        p.life += dt;
+        if (p.life >= p.maxLife) {
+          this.swapRemovePuff(i);
+          continue;
+        }
+        const t = p.life / p.maxLife;
+        p.px += p.vx * dt;
+        p.py += p.vy * dt;
+        p.pz += p.vz * dt;
+        p.vx *= puffDamp;
+        p.vy *= puffDamp;
+        p.vz *= puffDamp;
+        const sc = Math.max(0.01, (p.scale + p.grow * p.life) * (1 - t * t));
+        writeEulerScalePos(puffMatArr, i * 16, p.px, p.py, p.pz, t * 2, t * 3, 0, sc);
       }
-      const t = p.life / p.maxLife;
-      p.px += p.vx * dt;
-      p.py += p.vy * dt;
-      p.pz += p.vz * dt;
-      p.vx *= puffDamp;
-      p.vy *= puffDamp;
-      p.vz *= puffDamp;
-      const sc = Math.max(0.01, (p.scale + p.grow * p.life) * (1 - t * t));
-      this.dummy.position.set(p.px, p.py, p.pz);
-      this.dummy.rotation.set(t * 2, t * 3, 0);
-      this.dummy.scale.set(sc, sc, sc);
-      this.dummy.updateMatrix();
-      this.puffMesh.setMatrixAt(i, this.dummy.matrix);
+      if (puffDirty && this.activePuffCount > 0) {
+        markBufferRange(this.puffMesh.instanceMatrix, this.activePuffCount * 16);
+      }
     }
-    if (puffDirty) this.puffMesh.instanceMatrix.needsUpdate = true;
 
     for (let i = this.shockwaves.length - 1; i >= 0; i--) {
       const sw = this.shockwaves[i];
@@ -1444,6 +1623,7 @@ export class VoxelDebrisPool {
   }
 
   public reset(): void {
+    this.frameTick = 0;
     this.clampTimer = 0;
     this.totalClampedCount = 0;
     this.zeroGravityMode = false;

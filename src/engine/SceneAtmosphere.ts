@@ -34,16 +34,24 @@ import type { LightingMode, QualityPreset } from '../types';
 import { buildGreedyVoxelGeometry } from '../voxel/VoxelGreedyMesher';
 
 interface VoxelCloudItem {
-  mesh: THREE.Mesh;
+  offset: number;
   angle: number;
   radius: number;
   y: number;
   speed: number;
   rotY: number;
+  sc: number;
+  scY: number;
+}
+
+interface CloudInstancedBatch {
+  mesh: THREE.InstancedMesh;
+  matrixArray: Float32Array;
+  items: VoxelCloudItem[];
 }
 
 interface FloatingVoxelRock {
-  mesh: THREE.Mesh;
+  offset: number;
   angle: number;
   radiusX: number;
   radiusZ: number;
@@ -51,7 +59,90 @@ interface FloatingVoxelRock {
   bobAmp: number;
   bobSpeed: number;
   phase: number;
-  rotSpeed: THREE.Vector3;
+  sc: number;
+  rx: number;
+  ry: number;
+  rz: number;
+  rotSpeedX: number;
+  rotSpeedY: number;
+  rotSpeedZ: number;
+}
+
+interface RockInstancedBatch {
+  mesh: THREE.InstancedMesh;
+  matrixArray: Float32Array;
+  items: FloatingVoxelRock[];
+}
+
+function writeCloudMatrix(
+  out: Float32Array,
+  offset: number,
+  px: number,
+  py: number,
+  pz: number,
+  ry: number,
+  sc: number,
+  scY: number
+): void {
+  const c = Math.cos(ry) * sc;
+  const s = Math.sin(ry) * sc;
+  out[offset] = c;
+  out[offset + 1] = 0;
+  out[offset + 2] = -s;
+  out[offset + 3] = 0;
+  out[offset + 4] = 0;
+  out[offset + 5] = scY;
+  out[offset + 6] = 0;
+  out[offset + 7] = 0;
+  out[offset + 8] = s;
+  out[offset + 9] = 0;
+  out[offset + 10] = c;
+  out[offset + 11] = 0;
+  out[offset + 12] = px;
+  out[offset + 13] = py;
+  out[offset + 14] = pz;
+  out[offset + 15] = 1;
+}
+
+function writeRockMatrix(
+  out: Float32Array,
+  offset: number,
+  px: number,
+  py: number,
+  pz: number,
+  rx: number,
+  ry: number,
+  rz: number,
+  sc: number
+): void {
+  const a = Math.cos(rx);
+  const b = Math.sin(rx);
+  const c = Math.cos(ry);
+  const d = Math.sin(ry);
+  const e = Math.cos(rz);
+  const f = Math.sin(rz);
+
+  const ae = a * e;
+  const af = a * f;
+  const be = b * e;
+  const bf = b * f;
+
+  out[offset] = c * e * sc;
+  out[offset + 1] = (af + be * d) * sc;
+  out[offset + 2] = (bf - ae * d) * sc;
+  out[offset + 3] = 0;
+  out[offset + 4] = -c * f * sc;
+  out[offset + 5] = (ae - bf * d) * sc;
+  out[offset + 6] = (be + af * d) * sc;
+  out[offset + 7] = 0;
+  out[offset + 8] = d * sc;
+  out[offset + 9] = -b * c * sc;
+  out[offset + 10] = a * c * sc;
+  out[offset + 11] = 0;
+  out[offset + 12] = px;
+  out[offset + 13] = py;
+  out[offset + 14] = pz;
+  out[offset + 15] = 1;
 }
 
 const CLOUD_TOP = 1;
@@ -89,11 +180,11 @@ export class SceneAtmosphere {
 
   private cloudGroup = new THREE.Group();
   private cloudMat: THREE.MeshStandardMaterial;
-  private clouds: VoxelCloudItem[] = [];
+  private cloudBatches: CloudInstancedBatch[] = [];
 
   private rockGroup = new THREE.Group();
   private rockMat: THREE.MeshStandardMaterial;
-  private rocks: FloatingVoxelRock[] = [];
+  private rockBatches: RockInstancedBatch[] = [];
 
   private envTexture: THREE.Texture | null = null;
   private envRenderTarget: THREE.RenderTarget | null = null;
@@ -323,6 +414,7 @@ export class SceneAtmosphere {
     }
 
     const bloomPass = bloom(litColor, this.uBloomStrength, 0.55, 1.04);
+    bloomPass.setResolutionScale(0.5);
     this.bloomPass = bloomPass;
 
     const bloomed = litColor.add(bloomPass);
@@ -421,27 +513,56 @@ export class SceneAtmosphere {
 
     if (templates.length === 0) return;
 
+    const buckets: VoxelCloudItem[][] = templates.map(() => []);
     const count = 46;
     for (let i = 0; i < count; i++) {
-      const geo = templates[i % templates.length];
-      const mesh = new THREE.Mesh(geo, this.cloudMat);
+      const bucket = buckets[i % templates.length];
       const sc = 0.85 + ((i * 19) % 10) * 0.14;
-      mesh.scale.set(sc, sc * (0.75 + (i % 3) * 0.15), sc);
+      const scY = sc * (0.75 + (i % 3) * 0.15);
       const angle = (i * 2.39996) % (Math.PI * 2);
       const radius = 65 + ((i * 67) % 690);
       const y = -124 - ((i * 37) % 140);
       const rotY = (i * 1.13) % (Math.PI * 2);
-      mesh.position.set(Math.cos(angle) * radius, y, Math.sin(angle) * radius);
-      mesh.rotation.y = rotY;
-      this.cloudGroup.add(mesh);
-      this.clouds.push({
-        mesh,
+      bucket.push({
+        offset: bucket.length * 16,
         angle,
         radius,
         y,
         speed: 0.0042 * (0.65 + ((i * 13) % 10) * 0.07),
         rotY,
+        sc,
+        scY,
       });
+    }
+
+    for (let t = 0; t < templates.length; t++) {
+      const items = buckets[t];
+      if (items.length === 0) {
+        templates[t].dispose();
+        continue;
+      }
+      const mesh = new THREE.InstancedMesh(templates[t], this.cloudMat, items.length);
+      mesh.frustumCulled = false;
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      const matrixArray = mesh.instanceMatrix.array as Float32Array;
+      for (let i = 0; i < items.length; i++) {
+        const c = items[i];
+        writeCloudMatrix(
+          matrixArray,
+          c.offset,
+          Math.cos(c.angle) * c.radius,
+          c.y,
+          Math.sin(c.angle) * c.radius,
+          c.rotY,
+          c.sc,
+          c.scY
+        );
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      this.cloudGroup.add(mesh);
+      this.cloudBatches.push({ mesh, matrixArray, items });
     }
   }
 
@@ -483,20 +604,18 @@ export class SceneAtmosphere {
 
     if (templates.length === 0) return;
 
+    const buckets: FloatingVoxelRock[][] = templates.map(() => []);
     const count = 18;
     for (let i = 0; i < count; i++) {
-      const mesh = new THREE.Mesh(templates[i % templates.length], this.rockMat);
+      const bucket = buckets[i % templates.length];
       const sc = 0.65 + ((i * 17) % 10) * 0.14;
-      mesh.scale.setScalar(sc);
       const angle = (i / count) * Math.PI * 2 + (i % 3) * 0.1;
       const extra = 28 + ((i * 29) % 72);
       const radiusX = 245 + extra;
       const radiusZ = 305 + extra;
       const baseY = -24 - ((i * 23) % 85);
-      mesh.position.set(Math.cos(angle) * radiusX, baseY, Math.sin(angle) * radiusZ);
-      this.rockGroup.add(mesh);
-      this.rocks.push({
-        mesh,
+      bucket.push({
+        offset: bucket.length * 16,
         angle,
         radiusX,
         radiusZ,
@@ -504,25 +623,94 @@ export class SceneAtmosphere {
         bobAmp: 2.0 + (i % 4) * 1.0,
         bobSpeed: 0.4 + (i % 6) * 0.08,
         phase: i * 1.37,
-        rotSpeed: new THREE.Vector3(0.03 * ((i % 3) - 1), 0.07, 0.02 * (((i + 1) % 3) - 1)),
+        sc,
+        rx: 0,
+        ry: 0,
+        rz: 0,
+        rotSpeedX: 0.03 * ((i % 3) - 1),
+        rotSpeedY: 0.07,
+        rotSpeedZ: 0.02 * (((i + 1) % 3) - 1),
       });
+    }
+
+    for (let t = 0; t < templates.length; t++) {
+      const items = buckets[t];
+      if (items.length === 0) {
+        templates[t].dispose();
+        continue;
+      }
+      const mesh = new THREE.InstancedMesh(templates[t], this.rockMat, items.length);
+      mesh.frustumCulled = false;
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      const matrixArray = mesh.instanceMatrix.array as Float32Array;
+      for (let i = 0; i < items.length; i++) {
+        const r = items[i];
+        writeRockMatrix(
+          matrixArray,
+          r.offset,
+          Math.cos(r.angle) * r.radiusX,
+          r.baseY,
+          Math.sin(r.angle) * r.radiusZ,
+          r.rx,
+          r.ry,
+          r.rz,
+          r.sc
+        );
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      this.rockGroup.add(mesh);
+      this.rockBatches.push({ mesh, matrixArray, items });
     }
   }
 
   public update(dt: number): void {
     this.elapsed += dt;
-    for (const c of this.clouds) {
-      c.angle += c.speed * dt;
-      c.mesh.position.set(Math.cos(c.angle) * c.radius, c.y, Math.sin(c.angle) * c.radius);
-      c.mesh.rotation.y = c.rotY - c.angle;
+    for (let b = 0; b < this.cloudBatches.length; b++) {
+      const batch = this.cloudBatches[b];
+      const arr = batch.matrixArray;
+      const items = batch.items;
+      for (let i = 0; i < items.length; i++) {
+        const c = items[i];
+        c.angle += c.speed * dt;
+        writeCloudMatrix(
+          arr,
+          c.offset,
+          Math.cos(c.angle) * c.radius,
+          c.y,
+          Math.sin(c.angle) * c.radius,
+          c.rotY - c.angle,
+          c.sc,
+          c.scY
+        );
+      }
+      batch.mesh.instanceMatrix.needsUpdate = true;
     }
-    for (const r of this.rocks) {
-      r.angle += 0.004 * dt;
-      r.mesh.rotation.x += r.rotSpeed.x * dt;
-      r.mesh.rotation.y += r.rotSpeed.y * dt;
-      r.mesh.rotation.z += r.rotSpeed.z * dt;
-      const y = r.baseY + Math.sin(this.elapsed * r.bobSpeed + r.phase) * r.bobAmp;
-      r.mesh.position.set(Math.cos(r.angle) * r.radiusX, y, Math.sin(r.angle) * r.radiusZ);
+    for (let b = 0; b < this.rockBatches.length; b++) {
+      const batch = this.rockBatches[b];
+      const arr = batch.matrixArray;
+      const items = batch.items;
+      for (let i = 0; i < items.length; i++) {
+        const r = items[i];
+        r.angle += 0.004 * dt;
+        r.rx += r.rotSpeedX * dt;
+        r.ry += r.rotSpeedY * dt;
+        r.rz += r.rotSpeedZ * dt;
+        const y = r.baseY + Math.sin(this.elapsed * r.bobSpeed + r.phase) * r.bobAmp;
+        writeRockMatrix(
+          arr,
+          r.offset,
+          Math.cos(r.angle) * r.radiusX,
+          y,
+          Math.sin(r.angle) * r.radiusZ,
+          r.rx,
+          r.ry,
+          r.rz,
+          r.sc
+        );
+      }
+      batch.mesh.instanceMatrix.needsUpdate = true;
     }
   }
 
@@ -702,6 +890,16 @@ export class SceneAtmosphere {
       this.envRenderTarget = null;
     }
     this.envTexture = null;
+    for (const batch of this.cloudBatches) {
+      batch.mesh.geometry.dispose();
+      batch.mesh.dispose();
+    }
+    this.cloudBatches.length = 0;
+    for (const batch of this.rockBatches) {
+      batch.mesh.geometry.dispose();
+      batch.mesh.dispose();
+    }
+    this.rockBatches.length = 0;
     this.skyMesh.geometry.dispose();
     this.skyMat.dispose();
     this.cloudMat.dispose();

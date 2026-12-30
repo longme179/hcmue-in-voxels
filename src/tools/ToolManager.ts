@@ -706,6 +706,7 @@ export class ToolManager {
       rig.godRayGroup.visible = portalOpacity > 0.02;
       this.callbacks.onPortalLightIntensity?.(portalOpen * portalOpacity);
       this.voxelWorld.mirrorIslandRoot.visible = false;
+      this.voxelWorld.stepMirrorBatchPreparation();
       return;
     }
 
@@ -755,6 +756,7 @@ export class ToolManager {
       }
 
       if (this.voxelWorld.isMirrorIslandActive()) {
+        this.voxelWorld.ensureAllMirrorBatchesReady();
         const tiltFrac = THREE.MathUtils.clamp((168 - inc.currentY) / (168 - INCURSION_FINAL_DECK_Y), 0, 1);
         const sTilt = tiltFrac * tiltFrac * (3 - 2 * tiltFrac);
         inc.tmpPos.set(0, inc.currentY, 0);

@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>HCMUE in Voxels — 3D Voxel Destruction Sandbox</title>
+    <link rel="icon" type="image/png" href="./assets/ui/icon_incursion.png" />
     <meta
       name="description"
       content="Explore and demolish a 6.77M-voxel floating island recreation of Ho Chi Minh City University of Education (280 An Duong Vuong, District 5) right in your browser with Three.js & Rapier3D physics."
@@ -22,12 +23,22 @@
       content="Demolish a 6.77M-voxel floating island of HCMUE & District 5 in your browser."
     />
     <meta name="twitter:image" content="https://hcmue-in-voxels.vercel.app/og_preview.jpg" />
+    <link rel="preload" href="./assets/voxel_manifest.json" as="fetch" crossorigin />
+    <link rel="preload" href="./assets/hcmue_voxels.bin" as="fetch" crossorigin />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=Silkscreen:wght@400;700&display=swap"
       rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
     />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=Silkscreen:wght@400;700&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
   </head>
   <body>
     <div id="app">

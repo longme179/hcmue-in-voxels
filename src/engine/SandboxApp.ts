@@ -3,7 +3,7 @@ import { WebGPURenderer } from 'three/webgpu';
 import { CameraRig } from './CameraRig';
 import { SceneAtmosphere } from './SceneAtmosphere';
 import { ToolManager, type ToolStateCallbacks } from '../tools/ToolManager';
-import { VoxelWorld } from '../voxel/VoxelWorld';
+import { VoxelWorld, type VoxelPreloadBundle } from '../voxel/VoxelWorld';
 import type {
   CameraMode,
   LightingMode,
@@ -13,6 +13,129 @@ import type {
   TimeScale,
   ToolId,
 } from '../types';
+
+export type PowerPreference = 'low-power' | 'high-performance';
+
+export interface RendererBackendChoice {
+  powerPreference: PowerPreference;
+  forceWebGL: boolean;
+}
+
+interface ProbeGPUDevice {
+  addEventListener(type: string, listener: () => void): void;
+  lost: Promise<{ reason?: string }>;
+  createCommandEncoder(): {
+    beginRenderPass(desc: unknown): { end(): void };
+    finish(): unknown;
+  };
+  queue: {
+    submit(cmds: unknown[]): void;
+    onSubmittedWorkDone(): Promise<void>;
+  };
+  destroy(): void;
+}
+
+interface ProbeGPUAdapter {
+  info?: { vendor?: string; architecture?: string; device?: string; description?: string };
+  requestDevice(): Promise<ProbeGPUDevice>;
+}
+
+interface ProbeGPU {
+  requestAdapter(options?: { powerPreference?: PowerPreference }): Promise<ProbeGPUAdapter | null>;
+  getPreferredCanvasFormat(): string;
+}
+
+interface ProbeGPUCanvasContext {
+  configure(config: { device: ProbeGPUDevice; format: string; alphaMode: string }): void;
+  getCurrentTexture(): { createView(): unknown };
+  unconfigure(): void;
+}
+
+async function probeWebGPUSwapchain(
+  powerPreference: PowerPreference
+): Promise<{ ok: boolean; adapterKey: string }> {
+  const gpu = typeof navigator !== 'undefined' ? (navigator as Navigator & { gpu?: ProbeGPU }).gpu : undefined;
+  if (!gpu) return { ok: false, adapterKey: '' };
+
+  let device: ProbeGPUDevice | null = null;
+  let ctx: ProbeGPUCanvasContext | null = null;
+  try {
+    const adapter = await gpu.requestAdapter({ powerPreference });
+    if (!adapter) return { ok: false, adapterKey: '' };
+    const info = adapter.info;
+    const adapterKey = info ? `${info.vendor ?? ''}|${info.architecture ?? ''}|${info.device ?? ''}|${info.description ?? ''}` : powerPreference;
+
+    device = await adapter.requestDevice();
+    let failed = false;
+    device.addEventListener('uncapturederror', () => {
+      failed = true;
+    });
+    void device.lost.then((lostInfo) => {
+      if (lostInfo.reason !== 'destroyed') failed = true;
+    });
+
+    const probeCanvas = document.createElement('canvas');
+    probeCanvas.width = 4;
+    probeCanvas.height = 4;
+    ctx = probeCanvas.getContext('webgpu') as unknown as ProbeGPUCanvasContext | null;
+    if (!ctx) return { ok: false, adapterKey };
+
+    ctx.configure({
+      device,
+      format: gpu.getPreferredCanvasFormat(),
+      alphaMode: 'premultiplied',
+    });
+
+    const encoder = device.createCommandEncoder();
+    const view = ctx.getCurrentTexture().createView();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [
+        {
+          view,
+          clearValue: { r: 0, g: 0, b: 0, a: 1 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+    });
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    return { ok: !failed, adapterKey };
+  } catch {
+    return { ok: false, adapterKey: '' };
+  } finally {
+    try {
+      ctx?.unconfigure();
+    } catch {}
+    try {
+      device?.destroy();
+    } catch {}
+  }
+}
+
+export async function selectRendererBackend(): Promise<RendererBackendChoice> {
+  if (typeof navigator === 'undefined' || !('gpu' in navigator)) {
+    return { powerPreference: 'high-performance', forceWebGL: true };
+  }
+
+  const highPerf = await probeWebGPUSwapchain('high-performance');
+  if (highPerf.ok) {
+    return { powerPreference: 'high-performance', forceWebGL: false };
+  }
+  if (!highPerf.adapterKey) {
+    return { powerPreference: 'high-performance', forceWebGL: true };
+  }
+
+  const lowPower = await probeWebGPUSwapchain('low-power');
+  if (lowPower.ok) {
+    return { powerPreference: 'low-power', forceWebGL: false };
+  }
+
+  return { powerPreference: 'high-performance', forceWebGL: true };
+}
 
 export class SandboxApp {
   public readonly renderer: WebGPURenderer;
@@ -28,11 +151,16 @@ export class SandboxApp {
   private shadowRefreshCooldown = 0;
   private initialized = false;
 
-  constructor(canvas: HTMLCanvasElement, toolCallbacks: ToolStateCallbacks = {}) {
+  constructor(
+    canvas: HTMLCanvasElement,
+    toolCallbacks: ToolStateCallbacks = {},
+    backendChoice: RendererBackendChoice = { powerPreference: 'high-performance', forceWebGL: false }
+  ) {
     this.renderer = new WebGPURenderer({
       canvas,
       antialias: true,
-      powerPreference: 'high-performance',
+      powerPreference: backendChoice.powerPreference,
+      forceWebGL: backendChoice.forceWebGL,
     });
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
@@ -61,13 +189,22 @@ export class SandboxApp {
     window.addEventListener('resize', this.handleResize);
   }
 
-  public async init(onProgress: (p: LoadProgress) => void): Promise<void> {
+  public async init(
+    onProgress: (p: LoadProgress) => void,
+    preloadPromise?: Promise<VoxelPreloadBundle>
+  ): Promise<void> {
+    const preload = preloadPromise ?? VoxelWorld.startBackgroundPreload(onProgress);
+
     await this.renderer.init();
     this.atmosphere.initPostProcessing(this.cameraRig.camera);
     this.voxelWorld.initRenderer(this.renderer);
     this.initialized = true;
 
-    await this.voxelWorld.loadAndInit(onProgress, (url) => this.atmosphere.loadEnvironmentHDR(url));
+    void this.atmosphere.loadEnvironmentHDR('./assets/saigon_sky.hdr');
+
+    const bundle = await preload;
+    this.voxelWorld.finishInitFromPreload(bundle, onProgress);
+
     this.atmosphere.markShadowsDirty();
     this.lastTime = performance.now();
     this.loop(this.lastTime);
@@ -100,12 +237,12 @@ export class SandboxApp {
       sceneMutated = this.voxelWorld.step(simDt);
     }
 
-    if (sceneMutated) {
-      this.shadowRefreshCooldown -= realDt;
-      if (this.shadowRefreshCooldown <= 0) {
-        this.atmosphere.markShadowsDirty();
-        this.shadowRefreshCooldown = 1 / 30;
-      }
+    if (this.shadowRefreshCooldown > 0) {
+      this.shadowRefreshCooldown = Math.max(0, this.shadowRefreshCooldown - realDt);
+    }
+    if (sceneMutated && this.shadowRefreshCooldown <= 0) {
+      this.atmosphere.markShadowsDirty();
+      this.shadowRefreshCooldown = 1 / 20;
     }
 
     this.atmosphere.render(this.cameraRig.camera);

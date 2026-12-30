@@ -2,9 +2,15 @@ import * as THREE from 'three';
 import { ClippingGroup, type WebGPURenderer } from 'three/webgpu';
 import RAPIER from '@dimforge/rapier3d-compat';
 import type { LoadProgress } from '../types';
-import { extractDisconnectedVoxelIslands, markChunkAndSeamNeighbors, splitDynamicVoxelGrid } from './VoxelConnectivity';
+import { extractDisconnectedVoxelIslands, splitDynamicVoxelGrid } from './VoxelConnectivity';
 import { VoxelDebrisPool } from './VoxelDebrisPool';
 import { buildGreedyVoxelGeometry } from './VoxelGreedyMesher';
+import {
+  SPATIAL_BUCKET_COUNT,
+  decodeAndMeshBucketsInWorkers,
+  type WorkerBucketMeshResult,
+  type WorkerMeshedBucket,
+} from './VoxelWorkerPool';
 import type { DetachedVoxelIsland, VoxelManifest, VoxelShapeSpec } from './VoxelTypes';
 
 const RENDER_CHUNK_SIZE = 32;
@@ -12,10 +18,47 @@ const COARSE_COLLIDER_STEP = 4;
 const SPATIAL_CELL_SIZE = 16;
 const COLLIDER_EVICT_SEC = 10.0;
 const CONNECTIVITY_COALESCE_SEC = 0.14;
-const FRAME_WORK_BUDGET_MS = 7.0;
+const FRAME_WORK_BUDGET_MS = 3.2;
+const INCURSION_FRAME_BUDGET_MS = 4.0;
+const COLLIDER_BUILD_BUDGET_MS = 1.5;
+const EMPTY_UINT8 = new Uint8Array(0);
+const EMPTY_UINT32 = new Uint32Array(0);
+
+export interface VoxelPreloadBundle {
+  manifest: VoxelManifest;
+  meshResult: WorkerBucketMeshResult;
+}
 
 const COARSE_OCC = new Uint8Array(512);
 const COARSE_VIS = new Uint8Array(512);
+
+interface SpatialBatchBucket {
+  castShadow: boolean;
+  mesh: THREE.Mesh;
+  geometry: THREE.BufferGeometry;
+  indexAttr: THREE.BufferAttribute;
+  indexArray: Uint32Array;
+  originalIndices: Uint32Array | null;
+  dirty: boolean;
+  dirtyMin: number;
+  dirtyMax: number;
+  mirrorMesh: THREE.Mesh | null;
+  mirrorGeometry: THREE.BufferGeometry | null;
+  mirrorIndexAttr: THREE.BufferAttribute | null;
+  mirrorIndexArray: Uint32Array | null;
+  mirrorOriginalIndices: Uint32Array | null;
+  mirrorDirty: boolean;
+  mirrorDirtyMin: number;
+  mirrorDirtyMax: number;
+}
+
+interface PendingIslandSpawn {
+  island: DetachedVoxelIsland;
+  worldOrigin: THREE.Vector3;
+  worldQuat: THREE.Quaternion;
+  voxelSize: number;
+  impulse: THREE.Vector3;
+}
 
 export interface StaticVoxelObject {
   spec: VoxelShapeSpec;
@@ -28,11 +71,28 @@ export interface StaticVoxelObject {
   cZ: number;
   origin: THREE.Vector3;
   voxelSize: number;
+  invVoxelSize: number;
+  minX: number;
+  minY: number;
+  minZ: number;
+  maxX: number;
+  maxY: number;
+  maxZ: number;
   originalData: Uint8Array;
   data: Uint8Array;
+  lazyMirrorSource: Uint8Array | null;
+  originalSolidCount: number;
+  solidCount: number;
+  originalChunkSolidCount: Uint32Array;
+  chunkSolidCount: Uint32Array;
   group: THREE.Group;
   intactMesh: THREE.Mesh | null;
+  batchBucketIdx: number;
+  batchIndexStart: number;
+  batchIndexCount: number;
+  batchHidden: boolean;
   splitIntoChunks: boolean;
+  splitCursor: number;
   chunkMeshes: (THREE.Mesh | null)[];
   chunkColliders: RAPIER.Collider[][];
   chunkColliderBuilt: Uint8Array;
@@ -64,6 +124,9 @@ export interface DynamicVoxelBody {
   mass: number;
   age: number;
   lastSpeed: number;
+  lastColX: number;
+  lastColY: number;
+  lastColZ: number;
   removed: boolean;
 }
 
@@ -109,23 +172,6 @@ function hash3(x: number, y: number, z: number): number {
   return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
 }
 
-function decodeRLE(buf: Uint8Array, byteOffset: number, byteLength: number, outLen: number): Uint8Array {
-  const out = new Uint8Array(outLen);
-  const view = new DataView(buf.buffer, buf.byteOffset + byteOffset, byteLength);
-  let pos = 0;
-  let off = 0;
-  while (off + 3 <= byteLength && pos < outLen) {
-    const run = view.getUint16(off, true);
-    const val = view.getUint8(off + 2);
-    off += 3;
-    if (val !== 0) {
-      out.fill(val, pos, Math.min(outLen, pos + run));
-    }
-    pos += run;
-  }
-  return out;
-}
-
 function flipVoxelGridY(src: Uint8Array, sx: number, sy: number, sz: number): Uint8Array {
   const dst = new Uint8Array(src.length);
   const strideX = sy * sz;
@@ -140,61 +186,64 @@ function flipVoxelGridY(src: Uint8Array, sx: number, sy: number, sz: number): Ui
   return dst;
 }
 
-function cloneMirroredGeometryY(srcGeo: THREE.BufferGeometry, heightM: number): THREE.BufferGeometry {
-  const geo = new THREE.BufferGeometry();
-  const srcPos = srcGeo.getAttribute('position') as THREE.BufferAttribute;
-  const posArr = new Float32Array(srcPos.array.length);
-  posArr.set(srcPos.array as Float32Array);
-  for (let i = 1; i < posArr.length; i += 3) {
-    posArr[i] = heightM - posArr[i];
-  }
-  geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
-
-  const srcNorm = srcGeo.getAttribute('normal') as THREE.BufferAttribute;
-  const normArr = new Float32Array(srcNorm.array.length);
-  normArr.set(srcNorm.array as Float32Array);
-  for (let i = 1; i < normArr.length; i += 3) {
-    normArr[i] = -normArr[i];
-  }
-  geo.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
-
-  const srcCol = srcGeo.getAttribute('color');
-  if (srcCol) {
-    geo.setAttribute('color', srcCol);
-  }
-
-  const srcIdx = srcGeo.getIndex();
-  if (srcIdx) {
-    const arr = srcIdx.array;
-    const idxCopy = arr instanceof Uint32Array ? new Uint32Array(arr.length) : new Uint16Array(arr.length);
-    idxCopy.set(arr);
-    for (let k = 0; k + 2 < idxCopy.length; k += 3) {
-      const tmp = idxCopy[k + 1];
-      idxCopy[k + 1] = idxCopy[k + 2];
-      idxCopy[k + 2] = tmp;
+function computeChunkSolidCounts(
+  data: Uint8Array,
+  sx: number,
+  sy: number,
+  sz: number,
+  cX: number,
+  cY: number,
+  cZ: number
+): Uint32Array {
+  const counts = new Uint32Array(cX * cY * cZ);
+  const strideX = sy * sz;
+  for (let x = 0; x < sx; x++) {
+    const cx = x >> 5;
+    const cxOff = cx * cY;
+    const xOff = x * strideX;
+    for (let y = 0; y < sy; y++) {
+      const cyOff = (cxOff + (y >> 5)) * cZ;
+      const xyOff = xOff + y * sz;
+      for (let z = 0; z < sz; z++) {
+        if (data[xyOff + z] !== 0) {
+          counts[cyOff + (z >> 5)]++;
+        }
+      }
     }
-    geo.setIndex(new THREE.BufferAttribute(idxCopy, 1));
   }
+  return counts;
+}
 
-  if (srcGeo.boundingBox) {
-    const bb = srcGeo.boundingBox;
-    geo.boundingBox = new THREE.Box3(
-      new THREE.Vector3(bb.min.x, heightM - bb.max.y, bb.min.z),
-      new THREE.Vector3(bb.max.x, heightM - bb.min.y, bb.max.z)
-    );
-  } else {
-    geo.computeBoundingBox();
+function markDirtyBox(
+  obj: StaticVoxelObject,
+  x0: number,
+  y0: number,
+  z0: number,
+  x1: number,
+  y1: number,
+  z1: number
+): void {
+  const cx0 = Math.max(0, (x0 - 1) >> 5);
+  const cy0 = Math.max(0, (y0 - 1) >> 5);
+  const cz0 = Math.max(0, (z0 - 1) >> 5);
+  const cx1 = Math.min(obj.cX - 1, (x1 + 1) >> 5);
+  const cy1 = Math.min(obj.cY - 1, (y1 + 1) >> 5);
+  const cz1 = Math.min(obj.cZ - 1, (z1 + 1) >> 5);
+  const cY = obj.cY;
+  const cZ = obj.cZ;
+  for (let cx = cx0; cx <= cx1; cx++) {
+    const cxOff = cx * cY;
+    for (let cy = cy0; cy <= cy1; cy++) {
+      const cyOff = (cxOff + cy) * cZ;
+      for (let cz = cz0; cz <= cz1; cz++) {
+        const cIdx = cyOff + cz;
+        obj.dirtyChunks.add(cIdx);
+        if (obj.chunkColliderBuilt[cIdx] === 1) {
+          obj.chunkColliderBuilt[cIdx] = 2;
+        }
+      }
+    }
   }
-  if (srcGeo.boundingSphere) {
-    const bs = srcGeo.boundingSphere;
-    geo.boundingSphere = new THREE.Sphere(
-      new THREE.Vector3(bs.center.x, heightM - bs.center.y, bs.center.z),
-      bs.radius
-    );
-  } else {
-    geo.computeBoundingSphere();
-  }
-  return geo;
 }
 
 function rayAABBWithNormal(
@@ -243,10 +292,14 @@ function rayAABBWithNormal(
 export class VoxelWorld {
   public readonly islandRoot = new THREE.Group();
   public readonly staticVoxelsRoot = new THREE.Group();
+  private readonly staticIntactGroup = new THREE.Group();
   public readonly mirrorIslandRoot = new THREE.Group();
   public readonly mirrorVoxelsRoot = new THREE.Group();
+  private readonly mirrorIntactGroup = new THREE.Group();
   public readonly dynamicBodiesRoot = new THREE.Group();
   public readonly debris: VoxelDebrisPool;
+
+  private batchBuckets: (SpatialBatchBucket | null)[] = new Array(SPATIAL_BUCKET_COUNT).fill(null);
 
   public manifest!: VoxelManifest;
   public world!: RAPIER.World;
@@ -279,6 +332,7 @@ export class VoxelWorld {
   private invMirrorQuat = new THREE.Quaternion();
   private mirrorIslandBody: RAPIER.RigidBody | null = null;
   private mirrorSpatialCells: StaticVoxelObject[][] = [];
+  private mirrorBatchPrepCursor = SPATIAL_BUCKET_COUNT;
   private collisionCursor = 0;
   private antiGravPluckTimer = 0;
 
@@ -291,6 +345,7 @@ export class VoxelWorld {
 
   private pendingRemeshObjs = new Set<StaticVoxelObject>();
   private pendingConnectivityObjs = new Set<StaticVoxelObject>();
+  private pendingIslandSpawns: PendingIslandSpawn[] = [];
   private activeColliderSlots: ActiveColliderSlot[] = [];
   private simTime = 0;
   private evictTimer = 0;
@@ -302,18 +357,36 @@ export class VoxelWorld {
   private tmpWorld = new THREE.Vector3();
   private tmpDir = new THREE.Vector3();
   private tmpCorner = new THREE.Vector3();
+  private tmpMMin = new THREE.Vector3();
+  private tmpMMax = new THREE.Vector3();
+  private tmpSMin = new THREE.Vector3();
+  private tmpSMax = new THREE.Vector3();
+  private tmpCrushBase = new THREE.Vector3();
+  private tmpCrushOBase = new THREE.Vector3();
+  private tmpCrushStepX = new THREE.Vector3();
+  private tmpCrushStepY = new THREE.Vector3();
+  private tmpCrushStepZ = new THREE.Vector3();
+  private tmpMirrorCenter = new THREE.Vector3();
+  private tmpDynInvQ = new THREE.Quaternion();
+  private tmpDynLocCenter = new THREE.Vector3();
+  private tmpSamplePt = new THREE.Vector3();
   private tmpRaycaster = new THREE.Raycaster();
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
     this.islandRoot.name = 'VoxelIslandRoot';
     this.staticVoxelsRoot.name = 'StaticVoxels';
+    this.staticIntactGroup.name = 'StaticIntactBatches';
     this.mirrorIslandRoot.name = 'MirrorVoxelIslandRoot';
     this.mirrorVoxelsRoot.name = 'MirrorStaticVoxels';
+    this.mirrorIntactGroup.name = 'MirrorIntactBatches';
+    this.mirrorIntactGroup.scale.set(1, -1, 1);
     this.mirrorIslandRoot.visible = false;
     this.dynamicBodiesRoot.name = 'DynamicVoxelBodies';
 
+    this.islandRoot.add(this.staticIntactGroup);
     this.islandRoot.add(this.staticVoxelsRoot);
+    this.mirrorIslandRoot.add(this.mirrorIntactGroup);
     this.mirrorIslandRoot.add(this.mirrorVoxelsRoot);
     this.mirrorClipGroup.name = 'MirrorClippingGroup';
     this.mirrorClipGroup.clippingPlanes = [this.mirrorClipPlane];
@@ -341,36 +414,63 @@ export class VoxelWorld {
     this.debris.initRenderer(renderer);
   }
 
-  public async loadAndInit(
-    onProgress: (p: LoadProgress) => void,
-    loadHDR: (url: string) => Promise<void>
-  ): Promise<void> {
-    onProgress({ fraction: 0.08, status: 'Loading voxel world...', detail: '' });
+  public static async startBackgroundPreload(
+    onProgress?: (p: LoadProgress) => void
+  ): Promise<VoxelPreloadBundle> {
+    onProgress?.({ fraction: 0.08, status: 'Loading voxel world...', detail: '' });
 
+    const rapierReady = RAPIER.init();
     const [manifestResp, binResp] = await Promise.all([
       fetch('./assets/voxel_manifest.json'),
       fetch('./assets/hcmue_voxels.bin'),
-      RAPIER.init(),
-      loadHDR('./assets/saigon_sky.hdr'),
     ]);
 
     if (!manifestResp.ok || !binResp.ok) {
       throw new Error('Failed to load voxel_manifest.json or hcmue_voxels.bin');
     }
 
-    this.manifest = (await manifestResp.json()) as VoxelManifest;
-    const binBytes = new Uint8Array(await binResp.arrayBuffer());
+    const [manifest, binBuf] = await Promise.all([
+      manifestResp.json() as Promise<VoxelManifest>,
+      binResp.arrayBuffer(),
+    ]);
+    const binBytes = new Uint8Array(binBuf);
 
+    onProgress?.({ fraction: 0.28, status: 'Meshing voxels...', detail: '' });
+
+    const [meshResult] = await Promise.all([
+      decodeAndMeshBucketsInWorkers(
+        manifest.shapes,
+        binBytes,
+        manifest.palette,
+        RENDER_CHUNK_SIZE,
+        (completed, total) => {
+          onProgress?.({
+            fraction: 0.28 + 0.66 * (completed / total),
+            status: 'Building voxel island...',
+            detail: '',
+          });
+        }
+      ),
+      rapierReady,
+    ]);
+
+    return { manifest, meshResult };
+  }
+
+  public finishInitFromPreload(
+    bundle: VoxelPreloadBundle,
+    onProgress?: (p: LoadProgress) => void
+  ): void {
+    this.manifest = bundle.manifest;
     this.buildPhysicsWorld();
 
-    onProgress({ fraction: 0.35, status: 'Meshing voxels...', detail: '' });
-
     const shapes = this.manifest.shapes;
+    const shapeDataList = bundle.meshResult.shapes;
+
     for (let i = 0; i < shapes.length; i++) {
       const sp = shapes[i];
+      const sd = shapeDataList[i];
       const [sx, sy, sz] = sp.dims;
-      const decoded = decodeRLE(binBytes, sp.byteOffset, sp.byteLength, sx * sy * sz);
-      const originalData = decoded.slice();
 
       const cX = Math.ceil(sx / RENDER_CHUNK_SIZE);
       const cY = Math.ceil(sy / RENDER_CHUNK_SIZE);
@@ -382,6 +482,13 @@ export class VoxelWorld {
       grp.position.set(sp.origin[0], sp.origin[1], sp.origin[2]);
       this.staticVoxelsRoot.add(grp);
 
+      const minX = sp.origin[0];
+      const minY = sp.origin[1];
+      const minZ = sp.origin[2];
+      const maxX = minX + sx * sp.voxelSize;
+      const maxY = minY + sy * sp.voxelSize;
+      const maxZ = minZ + sz * sp.voxelSize;
+
       const obj: StaticVoxelObject = {
         spec: sp,
         isMirror: false,
@@ -391,13 +498,30 @@ export class VoxelWorld {
         cX,
         cY,
         cZ,
-        origin: new THREE.Vector3(sp.origin[0], sp.origin[1], sp.origin[2]),
+        origin: new THREE.Vector3(minX, minY, minZ),
         voxelSize: sp.voxelSize,
-        originalData,
-        data: decoded,
+        invVoxelSize: 1 / sp.voxelSize,
+        minX,
+        minY,
+        minZ,
+        maxX,
+        maxY,
+        maxZ,
+        originalData: sd.data,
+        data: sd.data,
+        lazyMirrorSource: null,
+        originalSolidCount: sd.totalSolid,
+        solidCount: sd.totalSolid,
+        originalChunkSolidCount: sd.chunkSolidCount,
+        chunkSolidCount: sd.chunkSolidCount,
         group: grp,
         intactMesh: null,
+        batchBucketIdx: sd.bucketIdx,
+        batchIndexStart: sd.batchIndexStart,
+        batchIndexCount: sd.batchIndexCount,
+        batchHidden: sd.bucketIdx < 0,
         splitIntoChunks: false,
+        splitCursor: 0,
         chunkMeshes: new Array<THREE.Mesh | null>(totalChunks).fill(null),
         chunkColliders: Array.from({ length: totalChunks }, () => []),
         chunkColliderBuilt: new Uint8Array(totalChunks),
@@ -408,32 +532,228 @@ export class VoxelWorld {
         connectivityCooldown: 0,
         lastTriggerPos: new THREE.Vector3(),
         lastTriggerSpeed: 12,
-        worldBBoxMin: new THREE.Vector3(sp.origin[0], sp.origin[1], sp.origin[2]),
-        worldBBoxMax: new THREE.Vector3(
-          sp.origin[0] + sx * sp.voxelSize,
-          sp.origin[1] + sy * sp.voxelSize,
-          sp.origin[2] + sz * sp.voxelSize
-        ),
+        worldBBoxMin: new THREE.Vector3(minX, minY, minZ),
+        worldBBoxMax: new THREE.Vector3(maxX, maxY, maxZ),
         solidMinY: 0,
         solidMaxY: sy - 1,
         lastQueryStamp: 0,
       };
 
-      this.buildIntactMesh(obj);
       this.staticObjects.push(obj);
-
-      if (i % 16 === 0) {
-        onProgress({ fraction: 0.35 + 0.62 * (i / shapes.length), status: 'Building voxel island...', detail: '' });
-      }
     }
 
+    this.attachWorkerBatches(bundle.meshResult.buckets);
     this.buildSpatialIndex();
-    onProgress({ fraction: 1.0, status: 'Ready', detail: '' });
+    onProgress?.({ fraction: 1.0, status: 'Ready', detail: '' });
+  }
+
+  public async loadAndInit(
+    onProgress: (p: LoadProgress) => void,
+    loadHDR: (url: string) => Promise<void>
+  ): Promise<void> {
+    const [bundle] = await Promise.all([
+      VoxelWorld.startBackgroundPreload(onProgress),
+      loadHDR('./assets/saigon_sky.hdr'),
+    ]);
+    this.finishInitFromPreload(bundle, onProgress);
+  }
+
+  private attachWorkerBatches(workerBuckets: WorkerMeshedBucket[]): void {
+    for (let i = 0; i < workerBuckets.length; i++) {
+      const wb = workerBuckets[i];
+      const b = wb.bucketIdx;
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(wb.positions, 3));
+      geo.setAttribute('normal', new THREE.BufferAttribute(wb.normals, 3, true));
+      geo.setAttribute('color', new THREE.BufferAttribute(wb.colors, 3, true));
+      const indexAttr = new THREE.BufferAttribute(wb.indices, 1);
+      geo.setIndex(indexAttr);
+
+      const minV = new THREE.Vector3(wb.bboxMin[0], wb.bboxMin[1], wb.bboxMin[2]);
+      const maxV = new THREE.Vector3(wb.bboxMax[0], wb.bboxMax[1], wb.bboxMax[2]);
+      geo.boundingBox = new THREE.Box3(minV, maxV);
+      const center = new THREE.Vector3().addVectors(minV, maxV).multiplyScalar(0.5);
+      geo.boundingSphere = new THREE.Sphere(center, center.distanceTo(maxV));
+
+      const mesh = new THREE.Mesh(geo, this.sharedVoxelMat);
+      mesh.name = `StaticBatch_${b}`;
+      mesh.castShadow = wb.castShadow;
+      mesh.receiveShadow = true;
+      this.staticIntactGroup.add(mesh);
+
+      this.batchBuckets[b] = {
+        castShadow: wb.castShadow,
+        mesh,
+        geometry: geo,
+        indexAttr,
+        indexArray: wb.indices,
+        originalIndices: null,
+        dirty: false,
+        dirtyMin: wb.indexCount,
+        dirtyMax: 0,
+        mirrorMesh: null,
+        mirrorGeometry: null,
+        mirrorIndexAttr: null,
+        mirrorIndexArray: null,
+        mirrorOriginalIndices: null,
+        mirrorDirty: false,
+        mirrorDirtyMin: wb.indexCount,
+        mirrorDirtyMax: 0,
+      };
+    }
+  }
+
+  private prepareMirrorBatchBucket(b: number): void {
+    const bucket = this.batchBuckets[b];
+    if (!bucket) return;
+
+    if (!bucket.mirrorGeometry) {
+      const srcOrig = bucket.originalIndices ?? bucket.indexArray;
+      const len = srcOrig.length;
+      const mirrorOrig = new Uint32Array(len);
+      for (let k = 0; k + 2 < len; k += 3) {
+        mirrorOrig[k] = srcOrig[k];
+        mirrorOrig[k + 1] = srcOrig[k + 2];
+        mirrorOrig[k + 2] = srcOrig[k + 1];
+      }
+      const mirrorIdxArr = mirrorOrig.slice();
+      const mGeo = new THREE.BufferGeometry();
+      mGeo.setAttribute('position', bucket.geometry.getAttribute('position'));
+      mGeo.setAttribute('normal', bucket.geometry.getAttribute('normal'));
+      mGeo.setAttribute('color', bucket.geometry.getAttribute('color'));
+      const mIdxAttr = new THREE.BufferAttribute(mirrorIdxArr, 1);
+      mGeo.setIndex(mIdxAttr);
+      if (bucket.geometry.boundingBox) {
+        mGeo.boundingBox = bucket.geometry.boundingBox.clone();
+      }
+      if (bucket.geometry.boundingSphere) {
+        mGeo.boundingSphere = bucket.geometry.boundingSphere.clone();
+      }
+
+      const mMesh = new THREE.Mesh(mGeo, this.mirrorVoxelMat);
+      mMesh.name = `MirrorBatch_${b}`;
+      mMesh.castShadow = bucket.castShadow;
+      mMesh.receiveShadow = true;
+      this.mirrorIntactGroup.add(mMesh);
+
+      bucket.mirrorMesh = mMesh;
+      bucket.mirrorGeometry = mGeo;
+      bucket.mirrorIndexAttr = mIdxAttr;
+      bucket.mirrorIndexArray = mirrorIdxArr;
+      bucket.mirrorOriginalIndices = mirrorOrig;
+      bucket.mirrorDirty = false;
+      bucket.mirrorDirtyMin = len;
+      bucket.mirrorDirtyMax = 0;
+    } else if (bucket.mirrorIndexArray && bucket.mirrorOriginalIndices && bucket.mirrorIndexAttr) {
+      bucket.mirrorIndexArray.set(bucket.mirrorOriginalIndices);
+      bucket.mirrorIndexAttr.clearUpdateRanges();
+      bucket.mirrorIndexAttr.needsUpdate = true;
+      bucket.mirrorDirty = false;
+      bucket.mirrorDirtyMin = bucket.mirrorIndexArray.length;
+      bucket.mirrorDirtyMax = 0;
+      if (bucket.mirrorMesh) bucket.mirrorMesh.visible = true;
+    }
+  }
+
+  public stepMirrorBatchPreparation(): void {
+    while (this.mirrorBatchPrepCursor < SPATIAL_BUCKET_COUNT) {
+      const b = this.mirrorBatchPrepCursor++;
+      if (this.batchBuckets[b]) {
+        this.prepareMirrorBatchBucket(b);
+        return;
+      }
+    }
+  }
+
+  public ensureAllMirrorBatchesReady(): void {
+    while (this.mirrorBatchPrepCursor < SPATIAL_BUCKET_COUNT) {
+      const b = this.mirrorBatchPrepCursor++;
+      if (this.batchBuckets[b]) {
+        this.prepareMirrorBatchBucket(b);
+      }
+    }
+  }
+
+  private hideObjectInBatch(obj: StaticVoxelObject): void {
+    if (obj.batchHidden || obj.batchBucketIdx < 0 || obj.batchIndexCount === 0) return;
+    const bucket = this.batchBuckets[obj.batchBucketIdx];
+    obj.batchHidden = true;
+    if (!bucket) return;
+
+    const start = obj.batchIndexStart;
+    const end = start + obj.batchIndexCount;
+    if (obj.isMirror) {
+      if (!bucket.mirrorIndexArray) return;
+      bucket.mirrorIndexArray.fill(0, start, end);
+      bucket.mirrorDirty = true;
+      if (start < bucket.mirrorDirtyMin) bucket.mirrorDirtyMin = start;
+      if (end > bucket.mirrorDirtyMax) bucket.mirrorDirtyMax = end;
+    } else {
+      if (bucket.originalIndices === null) {
+        bucket.originalIndices = bucket.indexArray.slice();
+      }
+      bucket.indexArray.fill(0, start, end);
+      bucket.dirty = true;
+      if (start < bucket.dirtyMin) bucket.dirtyMin = start;
+      if (end > bucket.dirtyMax) bucket.dirtyMax = end;
+    }
+  }
+
+  private flushDirtyBatches(): void {
+    for (let b = 0; b < SPATIAL_BUCKET_COUNT; b++) {
+      const bucket = this.batchBuckets[b];
+      if (!bucket) continue;
+      if (bucket.dirty && bucket.dirtyMax > bucket.dirtyMin) {
+        bucket.indexAttr.clearUpdateRanges();
+        bucket.indexAttr.addUpdateRange(bucket.dirtyMin, bucket.dirtyMax - bucket.dirtyMin);
+        bucket.indexAttr.needsUpdate = true;
+        bucket.dirty = false;
+        bucket.dirtyMin = bucket.indexArray.length;
+        bucket.dirtyMax = 0;
+      }
+      if (bucket.mirrorDirty && bucket.mirrorIndexAttr && bucket.mirrorIndexArray && bucket.mirrorDirtyMax > bucket.mirrorDirtyMin) {
+        bucket.mirrorIndexAttr.clearUpdateRanges();
+        bucket.mirrorIndexAttr.addUpdateRange(bucket.mirrorDirtyMin, bucket.mirrorDirtyMax - bucket.mirrorDirtyMin);
+        bucket.mirrorIndexAttr.needsUpdate = true;
+        bucket.mirrorDirty = false;
+        bucket.mirrorDirtyMin = bucket.mirrorIndexArray.length;
+        bucket.mirrorDirtyMax = 0;
+      }
+    }
+  }
+
+  private ensureMirrorDataMaterialized(obj: StaticVoxelObject): void {
+    if (!obj.lazyMirrorSource) return;
+    obj.data = flipVoxelGridY(obj.lazyMirrorSource, obj.sx, obj.sy, obj.sz);
+    obj.originalData = EMPTY_UINT8;
+    obj.chunkSolidCount = computeChunkSolidCounts(obj.data, obj.sx, obj.sy, obj.sz, obj.cX, obj.cY, obj.cZ);
+    obj.lazyMirrorSource = null;
+  }
+
+  private ensureMutableData(obj: StaticVoxelObject): void {
+    if (obj.lazyMirrorSource) {
+      this.ensureMirrorDataMaterialized(obj);
+      return;
+    }
+    if (!obj.isMirror && obj.data === obj.originalData) {
+      obj.data = obj.originalData.slice();
+      obj.chunkSolidCount = obj.originalChunkSolidCount.slice();
+    }
   }
 
   private buildPhysicsWorld(): void {
     this.world = new RAPIER.World({ x: 0, y: -23.5, z: 0 });
     this.islandBody = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(0, 0, 0));
+
+    // Pre-warm Rapier WASM contact solver + broadphase pipeline so first gameplay impact never stalls.
+    const warmFloor = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(0, -9000, 0));
+    this.world.createCollider(RAPIER.ColliderDesc.cuboid(2, 0.5, 2), warmFloor);
+    const warmDyn = this.world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(0, -8999.2, 0));
+    this.world.createCollider(RAPIER.ColliderDesc.cuboid(0.5, 0.5, 0.5), warmDyn);
+    this.world.timestep = 1 / 60;
+    this.world.step();
+    this.world.removeRigidBody(warmDyn);
+    this.world.removeRigidBody(warmFloor);
   }
 
   private buildSpatialIndex(): void {
@@ -533,7 +853,10 @@ export class VoxelWorld {
   }
 
   private eraseStaticObjectCompletely(obj: StaticVoxelObject): void {
-    obj.data.fill(0);
+    obj.lazyMirrorSource = null;
+    obj.data = EMPTY_UINT8;
+    obj.solidCount = 0;
+    obj.chunkSolidCount = EMPTY_UINT32;
     obj.solidMinY = 1;
     obj.solidMaxY = 0;
     obj.modified = true;
@@ -541,6 +864,8 @@ export class VoxelWorld {
     obj.dirtyChunks.clear();
     this.pendingRemeshObjs.delete(obj);
     this.pendingConnectivityObjs.delete(obj);
+
+    this.hideObjectInBatch(obj);
 
     if (obj.intactMesh) {
       obj.group.remove(obj.intactMesh);
@@ -566,7 +891,10 @@ export class VoxelWorld {
     ryVox: number,
     rzVox: number
   ): boolean {
-    if (obj.solidMinY > obj.solidMaxY) return false;
+    if (obj.solidMinY > obj.solidMaxY || obj.solidCount === 0) return false;
+    const lazySrc = obj.lazyMirrorSource;
+    const buf = lazySrc ?? obj.data;
+    const sy1 = obj.sy - 1;
     const strideY = obj.sz;
     const strideX = obj.sy * obj.sz;
 
@@ -576,7 +904,8 @@ export class VoxelWorld {
       const tx = Math.floor(Math.random() * obj.sx);
       const ty = obj.solidMinY + Math.floor(Math.random() * ySpan);
       const tz = Math.floor(Math.random() * obj.sz);
-      if (obj.data[tx * strideX + ty * strideY + tz] !== 0) {
+      const readY = lazySrc ? sy1 - ty : ty;
+      if (buf[tx * strideX + readY * strideY + tz] !== 0) {
         seedX = tx;
         seedY = ty;
         seedZ = tz;
@@ -611,20 +940,25 @@ export class VoxelWorld {
       const xOff = x * strideX;
       for (let y = y0; y <= y1; y++) {
         const ny = (y - seedY) * invRy;
-        const xyOff = xOff + y * strideY;
+        const readY = lazySrc ? sy1 - y : y;
+        const xyOff = xOff + readY * strideY;
         for (let z = z0; z <= z1; z++) {
           const idx = xyOff + z;
-          const pid = obj.data[idx];
+          const pid = buf[idx];
           if (pid === 0) continue;
           const nz = (z - seedZ) * invRz;
-          const d = Math.hypot(nx, ny, nz);
-          if (d > 0.72 + 0.42 * hash3(x, y, z)) continue;
+          const d2 = nx * nx + ny * ny + nz * nz;
+          if (d2 > 1.32) continue;
+          if (d2 > 0.5184) {
+            const lim = 0.72 + 0.42 * hash3(x, y, z);
+            if (d2 > lim * lim) continue;
+          }
 
           const lx = x - x0;
           const ly = y - y0;
           const lz = z - z0;
           subData[lx * subStrideX + ly * subStrideY + lz] = pid;
-          obj.data[idx] = 0;
+          if (!lazySrc && obj.data !== obj.originalData) obj.data[idx] = 0;
           solidCount++;
           if (lx < bMinX) bMinX = lx;
           if (lx > bMaxX) bMaxX = lx;
@@ -693,7 +1027,10 @@ export class VoxelWorld {
   }
 
   private scatterVoxelsFromObjectIntoZeroG(obj: StaticVoxelObject, count: number): void {
-    if (obj.solidMinY > obj.solidMaxY) return;
+    if (obj.solidMinY > obj.solidMaxY || obj.solidCount === 0) return;
+    const lazySrc = obj.lazyMirrorSource;
+    const buf = lazySrc ?? obj.data;
+    const sy1 = obj.sy - 1;
     const strideY = obj.sz;
     const strideX = obj.sy * obj.sz;
     const vs = obj.voxelSize;
@@ -704,7 +1041,8 @@ export class VoxelWorld {
       const rx = Math.floor(Math.random() * obj.sx);
       const ry = obj.solidMinY + Math.floor(Math.random() * ySpan);
       const rz = Math.floor(Math.random() * obj.sz);
-      const pid = obj.data[rx * strideX + ry * strideY + rz];
+      const readY = lazySrc ? sy1 - ry : ry;
+      const pid = buf[rx * strideX + readY * strideY + rz];
       if (pid === 0) continue;
 
       const pal = this.manifest.palette[pid] ?? [165, 160, 152, 0];
@@ -816,6 +1154,8 @@ export class VoxelWorld {
       processed++;
     }
 
+    this.flushDirtyBatches();
+
     if (this.shatterQueue.length === 0) {
       this.destroyIncursionMirrorIsland();
       return true;
@@ -826,10 +1166,10 @@ export class VoxelWorld {
   public getRemainingIntactStaticCount(): number {
     let count = 0;
     for (const s of this.staticObjects) {
-      if (s.intactMesh || s.chunkMeshes.some((m) => m !== null)) count++;
+      if (!s.batchHidden || s.intactMesh || s.chunkMeshes.some((m) => m !== null)) count++;
     }
     for (const m of this.mirrorObjects) {
-      if (m.intactMesh || m.chunkMeshes.some((c) => c !== null)) count++;
+      if (!m.batchHidden || m.intactMesh || m.chunkMeshes.some((c) => c !== null)) count++;
     }
     return count;
   }
@@ -841,6 +1181,8 @@ export class VoxelWorld {
     this.mirrorClipPlane.set(new THREE.Vector3(0, -1, 0), portalY);
     this.mirrorClipActive = true;
     this.mirrorClipGroup.enabled = true;
+
+    this.mirrorBatchPrepCursor = 0;
 
     this.mirrorSpatialCells = Array.from({ length: this.gridW * this.gridH }, () => []);
     this.mirrorIslandBody = this.world.createRigidBody(
@@ -865,7 +1207,13 @@ export class VoxelWorld {
       grp.position.set(src.origin.x, originY, src.origin.z);
       this.mirrorVoxelsRoot.add(grp);
 
-      const flippedData = flipVoxelGridY(src.originalData, sx, sy, sz);
+      const minX = src.origin.x;
+      const minY = originY;
+      const minZ = src.origin.z;
+      const maxX = minX + sx * vs;
+      const maxY = minY + heightM;
+      const maxZ = minZ + sz * vs;
+
       const mObj: StaticVoxelObject = {
         spec: sp,
         isMirror: true,
@@ -875,13 +1223,30 @@ export class VoxelWorld {
         cX: src.cX,
         cY: src.cY,
         cZ: src.cZ,
-        origin: new THREE.Vector3(src.origin.x, originY, src.origin.z),
+        origin: new THREE.Vector3(minX, minY, minZ),
         voxelSize: vs,
-        originalData: flippedData,
-        data: flippedData,
+        invVoxelSize: src.invVoxelSize,
+        minX,
+        minY,
+        minZ,
+        maxX,
+        maxY,
+        maxZ,
+        originalData: EMPTY_UINT8,
+        data: EMPTY_UINT8,
+        lazyMirrorSource: src.originalData,
+        originalSolidCount: src.originalSolidCount,
+        solidCount: src.originalSolidCount,
+        originalChunkSolidCount: EMPTY_UINT32,
+        chunkSolidCount: EMPTY_UINT32,
         group: grp,
         intactMesh: null,
+        batchBucketIdx: src.batchBucketIdx,
+        batchIndexStart: src.batchIndexStart,
+        batchIndexCount: src.batchIndexCount,
+        batchHidden: src.batchBucketIdx < 0,
         splitIntoChunks: false,
+        splitCursor: 0,
         chunkMeshes: new Array<THREE.Mesh | null>(totalChunks).fill(null),
         chunkColliders: Array.from({ length: totalChunks }, () => []),
         chunkColliderBuilt: new Uint8Array(totalChunks),
@@ -892,35 +1257,19 @@ export class VoxelWorld {
         connectivityCooldown: 0,
         lastTriggerPos: new THREE.Vector3(),
         lastTriggerSpeed: 12,
-        worldBBoxMin: new THREE.Vector3(src.origin.x, originY, src.origin.z),
-        worldBBoxMax: new THREE.Vector3(
-          src.origin.x + sx * vs,
-          originY + heightM,
-          src.origin.z + sz * vs
-        ),
+        worldBBoxMin: new THREE.Vector3(minX, minY, minZ),
+        worldBBoxMax: new THREE.Vector3(maxX, maxY, maxZ),
         solidMinY: 0,
         solidMaxY: sy - 1,
         lastQueryStamp: 0,
       };
 
-      if (src.intactMesh && !src.modified) {
-        const clonedGeo = cloneMirroredGeometryY(src.intactMesh.geometry, heightM);
-        const mesh = new THREE.Mesh(clonedGeo, this.mirrorVoxelMat);
-        mesh.castShadow = !sp.isTerrain || vs < 1.5;
-        mesh.receiveShadow = true;
-        mesh.userData.staticVoxelObj = mObj;
-        grp.add(mesh);
-        mObj.intactMesh = mesh;
-      } else {
-        this.buildIntactMesh(mObj);
-      }
-
       this.mirrorObjects.push(mObj);
 
-      const gx0 = Math.max(0, Math.floor((mObj.worldBBoxMin.x - this.gridMinX) / SPATIAL_CELL_SIZE));
-      const gx1 = Math.min(this.gridW - 1, Math.floor((mObj.worldBBoxMax.x - this.gridMinX) / SPATIAL_CELL_SIZE));
-      const gz0 = Math.max(0, Math.floor((mObj.worldBBoxMin.z - this.gridMinZ) / SPATIAL_CELL_SIZE));
-      const gz1 = Math.min(this.gridH - 1, Math.floor((mObj.worldBBoxMax.z - this.gridMinZ) / SPATIAL_CELL_SIZE));
+      const gx0 = Math.max(0, Math.floor((minX - this.gridMinX) / SPATIAL_CELL_SIZE));
+      const gx1 = Math.min(this.gridW - 1, Math.floor((maxX - this.gridMinX) / SPATIAL_CELL_SIZE));
+      const gz0 = Math.max(0, Math.floor((minZ - this.gridMinZ) / SPATIAL_CELL_SIZE));
+      const gz1 = Math.min(this.gridH - 1, Math.floor((maxZ - this.gridMinZ) / SPATIAL_CELL_SIZE));
       for (let gz = gz0; gz <= gz1; gz++) {
         const row = gz * this.gridW;
         for (let gx = gx0; gx <= gx1; gx++) {
@@ -994,8 +1343,14 @@ export class VoxelWorld {
       this.mirrorVoxelsRoot.remove(mObj.group);
     }
 
+    for (let b = 0; b < SPATIAL_BUCKET_COUNT; b++) {
+      const bucket = this.batchBuckets[b];
+      if (bucket?.mirrorMesh) bucket.mirrorMesh.visible = false;
+    }
+
     this.mirrorObjects = [];
     this.mirrorSpatialCells = [];
+    this.mirrorBatchPrepCursor = SPATIAL_BUCKET_COUNT;
     this.mirrorActive = false;
     this.mirrorSettled = false;
     this.mirrorClipActive = false;
@@ -1004,6 +1359,12 @@ export class VoxelWorld {
   }
 
   private trimObjectSolidYBounds(obj: StaticVoxelObject): void {
+    if (obj.lazyMirrorSource) return;
+    if (obj.solidCount <= 0) {
+      obj.solidMinY = 1;
+      obj.solidMaxY = 0;
+      return;
+    }
     const strideY = obj.sz;
     const strideX = obj.sy * obj.sz;
     while (obj.solidMaxY >= obj.solidMinY) {
@@ -1083,7 +1444,8 @@ export class VoxelWorld {
     sObj: StaticVoxelObject,
     ox0: number, oy0: number, oz0: number,
     ox1: number, oy1: number, oz1: number,
-    debrisBudget: { remaining: number; dustRemaining: number }
+    debrisBudget: { remaining: number; dustRemaining: number },
+    tDeadline: number
   ): number {
     const fineIsMain = !sObj.spec.isTerrain && mObj.spec.isTerrain
       ? true
@@ -1093,6 +1455,7 @@ export class VoxelWorld {
 
     const fine = fineIsMain ? sObj : mObj;
     const other = fineIsMain ? mObj : sObj;
+    if (fine.solidCount <= 0 || other.solidCount <= 0) return 0;
 
     let fMinX = Infinity, fMinY = Infinity, fMinZ = Infinity;
     let fMaxX = -Infinity, fMaxY = -Infinity, fMaxZ = -Infinity;
@@ -1120,17 +1483,20 @@ export class VoxelWorld {
     }
 
     const fVs = fine.voxelSize;
-    const fInvVs = 1 / fVs;
-    const fx0 = Math.max(0, Math.floor((fMinX - fine.origin.x) * fInvVs));
-    const fx1 = Math.min(fine.sx - 1, Math.ceil((fMaxX - fine.origin.x) * fInvVs));
-    const fy0 = Math.max(fine.solidMinY, Math.floor((fMinY - fine.origin.y) * fInvVs));
-    const fy1 = Math.min(fine.solidMaxY, Math.ceil((fMaxY - fine.origin.y) * fInvVs));
-    const fz0 = Math.max(0, Math.floor((fMinZ - fine.origin.z) * fInvVs));
-    const fz1 = Math.min(fine.sz - 1, Math.ceil((fMaxZ - fine.origin.z) * fInvVs));
+    const fInvVs = fine.invVoxelSize;
+    const fx0 = Math.max(0, Math.floor((fMinX - fine.minX) * fInvVs));
+    const fx1 = Math.min(fine.sx - 1, Math.ceil((fMaxX - fine.minX) * fInvVs));
+    const fy0 = Math.max(fine.solidMinY, Math.floor((fMinY - fine.minY) * fInvVs));
+    const fy1 = Math.min(fine.solidMaxY, Math.ceil((fMaxY - fine.minY) * fInvVs));
+    const fz0 = Math.max(0, Math.floor((fMinZ - fine.minZ) * fInvVs));
+    const fz1 = Math.min(fine.sz - 1, Math.ceil((fMaxZ - fine.minZ) * fInvVs));
     if (fx0 > fx1 || fy0 > fy1 || fz0 > fz1) return 0;
 
+    if (fine.lazyMirrorSource) this.ensureMirrorDataMaterialized(fine);
+    if (other.lazyMirrorSource) this.ensureMirrorDataMaterialized(other);
+
     const oVs = other.voxelSize;
-    const oInvVs = 1 / oVs;
+    const oInvVs = other.invVoxelSize;
     const mapFineToOther = (lx: number, ly: number, lz: number, out: THREE.Vector3) => {
       if (fine.isMirror) {
         this.mirrorLocalToWorld(lx, ly, lz, out);
@@ -1138,22 +1504,22 @@ export class VoxelWorld {
         this.worldToMirrorLocal(lx, ly, lz, out);
       }
       out.set(
-        (out.x - other.origin.x) * oInvVs,
-        (out.y - other.origin.y) * oInvVs,
-        (out.z - other.origin.z) * oInvVs
+        (out.x - other.minX) * oInvVs,
+        (out.y - other.minY) * oInvVs,
+        (out.z - other.minZ) * oInvVs
       );
       return out;
     };
 
-    const baseL = new THREE.Vector3(
-      fine.origin.x + (fx0 + 0.5) * fVs,
-      fine.origin.y + (fy0 + 0.5) * fVs,
-      fine.origin.z + (fz0 + 0.5) * fVs
+    const baseL = this.tmpCrushBase.set(
+      fine.minX + (fx0 + 0.5) * fVs,
+      fine.minY + (fy0 + 0.5) * fVs,
+      fine.minZ + (fz0 + 0.5) * fVs
     );
-    const oBase = mapFineToOther(baseL.x, baseL.y, baseL.z, new THREE.Vector3());
-    const oStepX = mapFineToOther(baseL.x + fVs, baseL.y, baseL.z, new THREE.Vector3()).sub(oBase);
-    const oStepY = mapFineToOther(baseL.x, baseL.y + fVs, baseL.z, new THREE.Vector3()).sub(oBase);
-    const oStepZ = mapFineToOther(baseL.x, baseL.y, baseL.z + fVs, new THREE.Vector3()).sub(oBase);
+    const oBase = mapFineToOther(baseL.x, baseL.y, baseL.z, this.tmpCrushOBase);
+    const oStepX = mapFineToOther(baseL.x + fVs, baseL.y, baseL.z, this.tmpCrushStepX).sub(oBase);
+    const oStepY = mapFineToOther(baseL.x, baseL.y + fVs, baseL.z, this.tmpCrushStepY).sub(oBase);
+    const oStepZ = mapFineToOther(baseL.x, baseL.y, baseL.z + fVs, this.tmpCrushStepZ).sub(oBase);
 
     const fStrideY = fine.sz;
     const fStrideX = fine.sy * fine.sz;
@@ -1171,10 +1537,22 @@ export class VoxelWorld {
     let carvedOther = 0;
     let sumFx = 0, sumFy = 0, sumFz = 0;
     let sumOx = 0, sumOy = 0, sumOz = 0;
+    let fDirtyMinX = fine.sx, fDirtyMinY = fine.sy, fDirtyMinZ = fine.sz;
+    let fDirtyMaxX = -1, fDirtyMaxY = -1, fDirtyMaxZ = -1;
+    let oDirtyMinX = oSx, oDirtyMinY = oSy, oDirtyMinZ = oSz;
+    let oDirtyMaxX = -1, oDirtyMaxY = -1, oDirtyMaxZ = -1;
+    const fCy = fine.cY, fCz = fine.cZ;
+    const oCy = other.cY, oCz = other.cZ;
+    let fData = fine.data;
+    let fChunkCounts = fine.chunkSolidCount;
+    let oData = other.data;
+    let oChunkCounts = other.chunkSolidCount;
 
     for (let fx = fx0; fx <= fx1; fx++) {
+      if (tDeadline > 0 && ((fx - fx0) & 3) === 3 && performance.now() >= tDeadline) break;
       const dfx = fx - fx0;
       const fxOff = fx * fStrideX;
+      const fCxOff = (fx >> 5) * fCy;
       const bx = oBase.x + oStepX.x * dfx;
       const by = oBase.y + oStepX.y * dfx;
       const bz = oBase.z + oStepX.z * dfx;
@@ -1182,25 +1560,44 @@ export class VoxelWorld {
       for (let fy = fy0; fy <= fy1; fy++) {
         const dfy = fy - fy0;
         const fxyOff = fxOff + fy * fStrideY;
+        const fCyOff = (fCxOff + (fy >> 5)) * fCz;
         let ox = bx + oStepY.x * dfy;
         let oy = by + oStepY.y * dfy;
         let oz = bz + oStepY.z * dfy;
 
         for (let fz = fz0; fz <= fz1; fz++) {
+          if (fChunkCounts[fCyOff + (fz >> 5)] === 0) {
+            const nextFz = Math.min(fz1 + 1, ((fz >> 5) + 1) * RENDER_CHUNK_SIZE);
+            const skip = nextFz - fz;
+            ox += oStepZ.x * skip;
+            oy += oStepZ.y * skip;
+            oz += oStepZ.z * skip;
+            fz = nextFz - 1;
+            continue;
+          }
           const fIdx = fxyOff + fz;
-          const fPid = fine.data[fIdx];
+          const fPid = fData[fIdx];
           if (fPid !== 0) {
             const oix = Math.floor(ox);
             const oiy = Math.floor(oy);
             const oiz = Math.floor(oz);
             if (oix >= 0 && oix < oSx && oiy >= 0 && oiy < oSy && oiz >= 0 && oiz < oSz) {
               const oIdx = oix * oStrideX + oiy * oStrideY + oiz;
-              const oPid = other.data[oIdx];
+              const oPid = oData[oIdx];
               if (oPid !== 0) {
                 const jag = hash3(fx, fy, fz);
 
-                fine.data[fIdx] = 0;
-                this.markDirtyVoxel(fine, fx, fy, fz);
+                if (carvedFine === 0) {
+                  this.ensureMutableData(fine);
+                  fData = fine.data;
+                  fChunkCounts = fine.chunkSolidCount;
+                }
+                fData[fIdx] = 0;
+                fine.solidCount--;
+                fChunkCounts[fCyOff + (fz >> 5)]--;
+                if (fx < fDirtyMinX) fDirtyMinX = fx; if (fx > fDirtyMaxX) fDirtyMaxX = fx;
+                if (fy < fDirtyMinY) fDirtyMinY = fy; if (fy > fDirtyMaxY) fDirtyMaxY = fy;
+                if (fz < fDirtyMinZ) fDirtyMinZ = fz; if (fz > fDirtyMaxZ) fDirtyMaxZ = fz;
                 carvedFine++;
                 sumFx += fx;
                 sumFy += fy;
@@ -1210,9 +1607,11 @@ export class VoxelWorld {
                   const ny = fy + fineCrushDirY;
                   if (ny >= 0 && ny < fine.sy) {
                     const nIdx = fxOff + ny * fStrideY + fz;
-                    if (fine.data[nIdx] !== 0) {
-                      fine.data[nIdx] = 0;
-                      this.markDirtyVoxel(fine, fx, ny, fz);
+                    if (fData[nIdx] !== 0) {
+                      fData[nIdx] = 0;
+                      fine.solidCount--;
+                      fChunkCounts[(fCxOff + (ny >> 5)) * fCz + (fz >> 5)]--;
+                      if (ny < fDirtyMinY) fDirtyMinY = ny; if (ny > fDirtyMaxY) fDirtyMaxY = ny;
                       carvedFine++;
                     }
                   }
@@ -1222,8 +1621,17 @@ export class VoxelWorld {
                   || (!fineIsBldgOtherTerrain && this.isShallowTerrainCrust(other, oiy))
                   || (fineIsBldgOtherTerrain && this.isShallowTerrainCrust(other, oiy) && jag < 0.72);
                 if (canCarveOther) {
-                  other.data[oIdx] = 0;
-                  this.markDirtyVoxel(other, oix, oiy, oiz);
+                  if (carvedOther === 0) {
+                    this.ensureMutableData(other);
+                    oData = other.data;
+                    oChunkCounts = other.chunkSolidCount;
+                  }
+                  oData[oIdx] = 0;
+                  other.solidCount--;
+                  oChunkCounts[((oix >> 5) * oCy + (oiy >> 5)) * oCz + (oiz >> 5)]--;
+                  if (oix < oDirtyMinX) oDirtyMinX = oix; if (oix > oDirtyMaxX) oDirtyMaxX = oix;
+                  if (oiy < oDirtyMinY) oDirtyMinY = oiy; if (oiy > oDirtyMaxY) oDirtyMaxY = oiy;
+                  if (oiz < oDirtyMinZ) oDirtyMinZ = oiz; if (oiz > oDirtyMaxZ) oDirtyMaxZ = oiz;
                   carvedOther++;
                   sumOx += oix;
                   sumOy += oiy;
@@ -1233,9 +1641,11 @@ export class VoxelWorld {
                     const ony = oiy + otherCrushDirY;
                     if (ony >= 0 && ony < oSy) {
                       const onIdx = oix * oStrideX + ony * oStrideY + oiz;
-                      if (other.data[onIdx] !== 0) {
-                        other.data[onIdx] = 0;
-                        this.markDirtyVoxel(other, oix, ony, oiz);
+                      if (oData[onIdx] !== 0) {
+                        oData[onIdx] = 0;
+                        other.solidCount--;
+                        oChunkCounts[((oix >> 5) * oCy + (ony >> 5)) * oCz + (oiz >> 5)]--;
+                        if (ony < oDirtyMinY) oDirtyMinY = ony; if (ony > oDirtyMaxY) oDirtyMaxY = ony;
                         carvedOther++;
                       }
                     }
@@ -1244,9 +1654,9 @@ export class VoxelWorld {
 
                 if (debrisBudget.remaining > 0 && (carvedFine <= 3 || carvedFine % 18 === 0)) {
                   const pal = this.manifest.palette[fPid] ?? [180, 175, 168, 0];
-                  const lx = fine.origin.x + (fx + 0.5) * fVs;
-                  const ly = fine.origin.y + (fy + 0.5) * fVs;
-                  const lz = fine.origin.z + (fz + 0.5) * fVs;
+                  const lx = fine.minX + (fx + 0.5) * fVs;
+                  const ly = fine.minY + (fy + 0.5) * fVs;
+                  const lz = fine.minZ + (fz + 0.5) * fVs;
                   let wx = lx, wy = ly, wz = lz;
                   if (fine.isMirror) {
                     this.mirrorLocalToWorld(lx, ly, lz, this.tmpWorld);
@@ -1265,7 +1675,8 @@ export class VoxelWorld {
                   debrisBudget.remaining--;
 
                   if (debrisBudget.dustRemaining > 0 && carvedFine % 54 === 0) {
-                    this.debris.burstSmokeFire(new THREE.Vector3(wx, wy, wz), 2, 3.5, 0.08);
+                    this.tmpVec.set(wx, wy, wz);
+                    this.debris.burstSmokeFire(this.tmpVec, 2, 3.5, 0.08);
                     debrisBudget.dustRemaining--;
                   }
                 }
@@ -1280,17 +1691,20 @@ export class VoxelWorld {
     }
 
     if (carvedFine > 0) {
+      markDirtyBox(fine, fDirtyMinX, fDirtyMinY, fDirtyMinZ, fDirtyMaxX, fDirtyMaxY, fDirtyMaxZ);
       fine.modified = true;
-      this.trimObjectSolidYBounds(fine);
+      if (fine.solidCount <= 0 || fDirtyMinY <= fine.solidMinY || fDirtyMaxY >= fine.solidMaxY) {
+        this.trimObjectSolidYBounds(fine);
+      }
       this.pendingRemeshObjs.add(fine);
       if (!fine.spec.isTerrain) {
         const invC = 1 / carvedFine;
         fine.needsConnectivity = true;
         fine.connectivityCooldown = CONNECTIVITY_COALESCE_SEC;
         fine.lastTriggerPos.set(
-          fine.origin.x + sumFx * invC * fVs,
-          fine.origin.y + sumFy * invC * fVs,
-          fine.origin.z + sumFz * invC * fVs
+          fine.minX + sumFx * invC * fVs,
+          fine.minY + sumFy * invC * fVs,
+          fine.minZ + sumFz * invC * fVs
         );
         fine.lastTriggerSpeed = 16;
         this.pendingConnectivityObjs.add(fine);
@@ -1298,17 +1712,20 @@ export class VoxelWorld {
     }
 
     if (carvedOther > 0) {
+      markDirtyBox(other, oDirtyMinX, oDirtyMinY, oDirtyMinZ, oDirtyMaxX, oDirtyMaxY, oDirtyMaxZ);
       other.modified = true;
-      this.trimObjectSolidYBounds(other);
+      if (other.solidCount <= 0 || oDirtyMinY <= other.solidMinY || oDirtyMaxY >= other.solidMaxY) {
+        this.trimObjectSolidYBounds(other);
+      }
       this.pendingRemeshObjs.add(other);
       if (!other.spec.isTerrain) {
         const invC = 1 / carvedOther;
         other.needsConnectivity = true;
         other.connectivityCooldown = CONNECTIVITY_COALESCE_SEC;
         other.lastTriggerPos.set(
-          other.origin.x + sumOx * invC * oVs,
-          other.origin.y + sumOy * invC * oVs,
-          other.origin.z + sumOz * invC * oVs
+          other.minX + sumOx * invC * oVs,
+          other.minY + sumOy * invC * oVs,
+          other.minZ + sumOz * invC * oVs
         );
         other.lastTriggerSpeed = 16;
         this.pendingConnectivityObjs.add(other);
@@ -1322,26 +1739,27 @@ export class VoxelWorld {
     if (!this.mirrorActive || this.mirrorObjects.length === 0) return 0;
 
     const tStart = performance.now();
-    const budgetMs = exhaustive ? 24.0 : 8.0;
+    const budgetMs = exhaustive ? 12.0 : 3.2;
+    const tDeadline = exhaustive ? 0 : tStart + budgetMs;
     const totalMirror = this.mirrorObjects.length;
     const debrisBudget = { remaining: exhaustive ? 60 : 48, dustRemaining: exhaustive ? 8 : 6 };
     let totalCarved = 0;
 
-    const mMin = new THREE.Vector3();
-    const mMax = new THREE.Vector3();
-    const sMin = new THREE.Vector3();
-    const sMax = new THREE.Vector3();
+    const mMin = this.tmpMMin;
+    const mMax = this.tmpMMax;
+    const sMin = this.tmpSMin;
+    const sMax = this.tmpSMax;
 
     const runPass = (buildingsOnly: boolean): void => {
       for (let stepIdx = 0; stepIdx < totalMirror; stepIdx++) {
-        if (!exhaustive && performance.now() - tStart >= budgetMs) break;
+        if (!exhaustive && performance.now() >= tDeadline) break;
         const mIdx = (this.collisionCursor + stepIdx) % totalMirror;
         const mObj = this.mirrorObjects[mIdx];
         if (!this.getObjectActiveWorldAABB(mObj, mMin, mMax)) continue;
         if (mMin.y > 90 || mMax.y < -132) continue;
 
         this.forEachStaticInXZ(mMin.x, mMax.x, mMin.z, mMax.z, (sObj) => {
-          if (!exhaustive && performance.now() - tStart >= budgetMs) return;
+          if (!exhaustive && performance.now() >= tDeadline) return;
           const pairIsTerrainOnly = mObj.spec.isTerrain && sObj.spec.isTerrain;
           if (buildingsOnly && pairIsTerrainOnly) return;
           if (!buildingsOnly && !pairIsTerrainOnly) return;
@@ -1355,13 +1773,13 @@ export class VoxelWorld {
           const oz1 = Math.min(mMax.z, sMax.z);
           if (ox0 >= ox1 || oy0 >= oy1 || oz0 >= oz1) return;
 
-          totalCarved += this.crushOverlappingPair(mObj, sObj, ox0, oy0, oz0, ox1, oy1, oz1, debrisBudget);
+          totalCarved += this.crushOverlappingPair(mObj, sObj, ox0, oy0, oz0, ox1, oy1, oz1, debrisBudget, tDeadline);
         });
       }
     };
 
     runPass(true);
-    if (exhaustive || performance.now() - tStart < budgetMs) {
+    if (exhaustive || performance.now() < tDeadline) {
       runPass(false);
     }
 
@@ -1431,31 +1849,6 @@ export class VoxelWorld {
     }
   }
 
-  private buildIntactMesh(obj: StaticVoxelObject): void {
-    if (obj.intactMesh) {
-      obj.group.remove(obj.intactMesh);
-      obj.intactMesh.geometry.dispose();
-      obj.intactMesh = null;
-    }
-    const geo = buildGreedyVoxelGeometry(
-      obj.data,
-      obj.sx,
-      obj.sy,
-      obj.sz,
-      this.manifest.palette,
-      obj.voxelSize,
-      0, 0, 0,
-      obj.sx, obj.sy, obj.sz
-    );
-    if (!geo) return;
-    const mesh = new THREE.Mesh(geo, obj.isMirror ? this.mirrorVoxelMat : this.sharedVoxelMat);
-    mesh.castShadow = !obj.spec.isTerrain || obj.voxelSize < 1.5;
-    mesh.receiveShadow = true;
-    mesh.userData.staticVoxelObj = obj;
-    obj.group.add(mesh);
-    obj.intactMesh = mesh;
-  }
-
   private removeSubChunkColliders(obj: StaticVoxelObject, cIdx: number): void {
     const oldCols = obj.chunkColliders[cIdx];
     for (let i = 0; i < oldCols.length; i++) {
@@ -1486,6 +1879,11 @@ export class VoxelWorld {
     const x1 = Math.min(obj.sx, x0 + RENDER_CHUNK_SIZE);
     const y1 = Math.min(obj.sy, y0 + RENDER_CHUNK_SIZE);
     const z1 = Math.min(obj.sz, z0 + RENDER_CHUNK_SIZE);
+
+    if (obj.lazyMirrorSource) {
+      this.ensureMirrorDataMaterialized(obj);
+    }
+    if (obj.chunkSolidCount[cIdx] === 0) return;
 
     const effStep = COARSE_COLLIDER_STEP;
     const nx = Math.ceil((x1 - x0) / effStep);
@@ -1609,23 +2007,30 @@ export class VoxelWorld {
     minZ: number,
     maxX: number,
     maxY: number,
-    maxZ: number
-  ): void {
+    maxZ: number,
+    tDeadline: number
+  ): boolean {
+    let completed = true;
     this.forEachInGridXZ(cells, minX, maxX, minZ, maxZ, (obj) => {
+      if (!completed || obj.solidCount <= 0) return;
+      if (tDeadline > 0 && performance.now() >= tDeadline) {
+        completed = false;
+        return;
+      }
       if (
-        maxX < obj.worldBBoxMin.x || minX > obj.worldBBoxMax.x ||
-        maxY < obj.worldBBoxMin.y || minY > obj.worldBBoxMax.y ||
-        maxZ < obj.worldBBoxMin.z || minZ > obj.worldBBoxMax.z
+        maxX < obj.minX || minX > obj.maxX ||
+        maxY < obj.minY || minY > obj.maxY ||
+        maxZ < obj.minZ || minZ > obj.maxZ
       ) {
         return;
       }
-      const invChunk = 1 / (obj.voxelSize * RENDER_CHUNK_SIZE);
-      const cx0 = Math.max(0, Math.floor((minX - obj.origin.x) * invChunk));
-      const cx1 = Math.min(obj.cX - 1, Math.floor((maxX - obj.origin.x) * invChunk));
-      const cy0 = Math.max(0, Math.floor((minY - obj.origin.y) * invChunk));
-      const cy1 = Math.min(obj.cY - 1, Math.floor((maxY - obj.origin.y) * invChunk));
-      const cz0 = Math.max(0, Math.floor((minZ - obj.origin.z) * invChunk));
-      const cz1 = Math.min(obj.cZ - 1, Math.floor((maxZ - obj.origin.z) * invChunk));
+      const invChunk = obj.invVoxelSize * (1 / RENDER_CHUNK_SIZE);
+      const cx0 = Math.max(0, Math.floor((minX - obj.minX) * invChunk));
+      const cx1 = Math.min(obj.cX - 1, Math.floor((maxX - obj.minX) * invChunk));
+      const cy0 = Math.max(0, Math.floor((minY - obj.minY) * invChunk));
+      const cy1 = Math.min(obj.cY - 1, Math.floor((maxY - obj.minY) * invChunk));
+      const cz0 = Math.max(0, Math.floor((minZ - obj.minZ) * invChunk));
+      const cz1 = Math.min(obj.cZ - 1, Math.floor((maxZ - obj.minZ) * invChunk));
 
       for (let cx = cx0; cx <= cx1; cx++) {
         for (let cy = cy0; cy <= cy1; cy++) {
@@ -1634,18 +2039,38 @@ export class VoxelWorld {
             if (obj.chunkColliderBuilt[cIdx] === 1) {
               obj.chunkColliderLastUsed[cIdx] = this.simTime;
             } else {
+              if (!obj.lazyMirrorSource && obj.chunkSolidCount[cIdx] === 0) {
+                if (obj.chunkColliderBuilt[cIdx] === 2) this.removeSubChunkColliders(obj, cIdx);
+                continue;
+              }
+              if (tDeadline > 0 && performance.now() >= tDeadline) {
+                completed = false;
+                return;
+              }
               this.rebuildSubChunkColliders(obj, cx, cy, cz, cIdx);
             }
           }
         }
       }
     });
+    return completed;
   }
 
-  private ensureCollidersInAABB(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number): void {
-    this.ensureCollidersInGridAABB(this.spatialCells, minX, minY, minZ, maxX, maxY, maxZ);
+  private ensureCollidersInAABB(
+    minX: number,
+    minY: number,
+    minZ: number,
+    maxX: number,
+    maxY: number,
+    maxZ: number,
+    tDeadline = 0
+  ): boolean {
+    if (!this.ensureCollidersInGridAABB(this.spatialCells, minX, minY, minZ, maxX, maxY, maxZ, tDeadline)) {
+      return false;
+    }
 
     if (this.mirrorActive && this.mirrorSettled && this.mirrorIslandBody) {
+      if (tDeadline > 0 && performance.now() >= tDeadline) return false;
       let mMinX = Infinity, mMinY = Infinity, mMinZ = Infinity;
       let mMaxX = -Infinity, mMaxY = -Infinity, mMaxZ = -Infinity;
       for (let ix = 0; ix < 2; ix++) {
@@ -1664,8 +2089,9 @@ export class VoxelWorld {
           }
         }
       }
-      this.ensureCollidersInGridAABB(this.mirrorSpatialCells, mMinX, mMinY, mMinZ, mMaxX, mMaxY, mMaxZ);
+      return this.ensureCollidersInGridAABB(this.mirrorSpatialCells, mMinX, mMinY, mMinZ, mMaxX, mMaxY, mMaxZ, tDeadline);
     }
+    return true;
   }
 
   private evictStaleColliders(): void {
@@ -1683,13 +2109,24 @@ export class VoxelWorld {
     }
   }
 
-  private rebuildSubChunkMesh(obj: StaticVoxelObject, cx: number, cy: number, cz: number): void {
+  private rebuildSubChunkMesh(obj: StaticVoxelObject, cx: number, cy: number, cz: number, visible = true): void {
     const cIdx = (cx * obj.cY + cy) * obj.cZ + cz;
     const oldMesh = obj.chunkMeshes[cIdx];
     if (oldMesh) {
       obj.group.remove(oldMesh);
       oldMesh.geometry.dispose();
       obj.chunkMeshes[cIdx] = null;
+    }
+
+    if (obj.lazyMirrorSource) {
+      this.ensureMirrorDataMaterialized(obj);
+    }
+
+    if (obj.chunkSolidCount[cIdx] === 0) {
+      if (obj.chunkColliderBuilt[cIdx] !== 0) {
+        this.removeSubChunkColliders(obj, cIdx);
+      }
+      return;
     }
 
     const x0 = cx * RENDER_CHUNK_SIZE;
@@ -1710,8 +2147,8 @@ export class VoxelWorld {
       z0 + RENDER_CHUNK_SIZE
     );
 
-    if (obj.chunkColliderBuilt[cIdx] !== 0) {
-      this.rebuildSubChunkColliders(obj, cx, cy, cz, cIdx);
+    if (obj.chunkColliderBuilt[cIdx] === 1) {
+      obj.chunkColliderBuilt[cIdx] = 2;
     }
 
     if (!geo) return;
@@ -1719,38 +2156,49 @@ export class VoxelWorld {
     const mesh = new THREE.Mesh(geo, obj.isMirror ? this.mirrorVoxelMat : this.sharedVoxelMat);
     mesh.castShadow = !obj.spec.isTerrain || obj.voxelSize < 1.5;
     mesh.receiveShadow = true;
+    mesh.visible = visible;
     mesh.userData.staticVoxelObj = obj;
     obj.group.add(mesh);
     obj.chunkMeshes[cIdx] = mesh;
   }
 
-  private splitIntactObjectIntoChunks(obj: StaticVoxelObject): void {
-    obj.splitIntoChunks = true;
+  private stepProgressiveSplit(obj: StaticVoxelObject, tStart: number, budgetMs: number): boolean {
+    if (obj.lazyMirrorSource) {
+      this.ensureMirrorDataMaterialized(obj);
+    }
+    const totalChunks = obj.cX * obj.cY * obj.cZ;
+    let builtThisTick = 0;
+
+    while (obj.splitCursor < totalChunks) {
+      const cIdx = obj.splitCursor++;
+      if (obj.chunkSolidCount[cIdx] === 0) {
+        obj.dirtyChunks.delete(cIdx);
+        continue;
+      }
+      const cz = cIdx % obj.cZ;
+      const rem = (cIdx - cz) / obj.cZ;
+      const cy = rem % obj.cY;
+      const cx = (rem - cy) / obj.cY;
+      this.rebuildSubChunkMesh(obj, cx, cy, cz, false);
+      obj.dirtyChunks.delete(cIdx);
+      builtThisTick++;
+      if (builtThisTick >= 1 && performance.now() - tStart >= budgetMs) {
+        return false;
+      }
+    }
+
+    this.hideObjectInBatch(obj);
     if (obj.intactMesh) {
       obj.group.remove(obj.intactMesh);
       obj.intactMesh.geometry.dispose();
       obj.intactMesh = null;
     }
-    for (let cx = 0; cx < obj.cX; cx++) {
-      for (let cy = 0; cy < obj.cY; cy++) {
-        for (let cz = 0; cz < obj.cZ; cz++) {
-          this.rebuildSubChunkMesh(obj, cx, cy, cz);
-        }
-      }
+    for (let i = 0; i < obj.chunkMeshes.length; i++) {
+      const m = obj.chunkMeshes[i];
+      if (m) m.visible = true;
     }
-    obj.dirtyChunks.clear();
-  }
-
-  private markDirtyVoxel(obj: StaticVoxelObject, x: number, y: number, z: number): void {
-    const prevSize = obj.dirtyChunks.size;
-    markChunkAndSeamNeighbors(obj.dirtyChunks, x, y, z, RENDER_CHUNK_SIZE, obj.cX, obj.cY, obj.cZ);
-    if (obj.dirtyChunks.size !== prevSize) {
-      for (const cIdx of obj.dirtyChunks) {
-        if (obj.chunkColliderBuilt[cIdx] === 1) {
-          obj.chunkColliderBuilt[cIdx] = 2;
-        }
-      }
-    }
+    obj.splitIntoChunks = true;
+    return true;
   }
 
   private enforceDynamicBudget(): void {
@@ -1836,7 +2284,8 @@ export class VoxelWorld {
     const body = this.world.createRigidBody(desc);
 
     let colliderCount = 0;
-    if (!opts?.singleCollider) {
+    const useCompound = !opts?.singleCollider && island.solidCount >= 180 && (sx >= 6 || sy >= 6 || sz >= 6);
+    if (useCompound) {
       const strideY = sz;
       const strideX = sy * sz;
       const splitsX = sx >= 6 ? 2 : 1;
@@ -1925,6 +2374,9 @@ export class VoxelWorld {
       mass,
       age: 0,
       lastSpeed: initialVel ? initialVel.length() : 0,
+      lastColX: 1e9,
+      lastColY: 1e9,
+      lastColZ: 1e9,
       removed: false,
     };
     this.dynamicBodies.set(id, dyn);
@@ -1955,17 +2407,19 @@ export class VoxelWorld {
     let debrisSpawned = 0;
 
     const carveStaticSet = (cells: StaticVoxelObject[][], localCenter: THREE.Vector3, isMirror: boolean) => {
+      const rPadSq = radius * radius * 1.25;
       this.forEachInGridXZ(cells, localCenter.x - rPad, localCenter.x + rPad, localCenter.z - rPad, localCenter.z + rPad, (obj) => {
-        const dxB = Math.max(0, obj.worldBBoxMin.x - localCenter.x, localCenter.x - obj.worldBBoxMax.x);
-        const dyB = Math.max(0, obj.worldBBoxMin.y - localCenter.y, localCenter.y - obj.worldBBoxMax.y);
-        const dzB = Math.max(0, obj.worldBBoxMin.z - localCenter.z, localCenter.z - obj.worldBBoxMax.z);
-        if (dxB * dxB + dyB * dyB + dzB * dzB > radius * radius * 1.25) return;
+        const dxB = Math.max(0, obj.minX - localCenter.x, localCenter.x - obj.maxX);
+        const dyB = Math.max(0, obj.minY - localCenter.y, localCenter.y - obj.maxY);
+        const dzB = Math.max(0, obj.minZ - localCenter.z, localCenter.z - obj.maxZ);
+        if (dxB * dxB + dyB * dyB + dzB * dzB > rPadSq) return;
+        if (obj.solidCount <= 0) return;
 
         const vs = obj.voxelSize;
-        const invVs = 1 / vs;
-        const bx = (localCenter.x - obj.origin.x) * invVs;
-        const by = (localCenter.y - obj.origin.y) * invVs;
-        const bz = (localCenter.z - obj.origin.z) * invVs;
+        const invVs = obj.invVoxelSize;
+        const bx = (localCenter.x - obj.minX) * invVs;
+        const by = (localCenter.y - obj.minY) * invVs;
+        const bz = (localCenter.z - obj.minZ) * invVs;
         const rVox = rPad * invVs;
 
         const ix0 = Math.max(0, Math.floor(bx - rVox));
@@ -1974,38 +2428,72 @@ export class VoxelWorld {
         const iy1 = Math.min(obj.sy - 1, Math.ceil(by + rVox));
         const iz0 = Math.max(0, Math.floor(bz - rVox));
         const iz1 = Math.min(obj.sz - 1, Math.ceil(bz + rVox));
+        if (ix0 > ix1 || iy0 > iy1 || iz0 > iz1) return;
+
+        if (obj.lazyMirrorSource) {
+          this.ensureMirrorDataMaterialized(obj);
+        }
 
         const strideY = obj.sz;
         const strideX = obj.sy * obj.sz;
         let carvedHere = 0;
         const baseRVox = radius * invVs;
+        const minR2 = (baseRVox * 0.8) * (baseRVox * 0.8);
+        const maxR2 = (baseRVox * 1.16) * (baseRVox * 1.16);
+        let dMinX = obj.sx, dMinY = obj.sy, dMinZ = obj.sz;
+        let dMaxX = -1, dMaxY = -1, dMaxZ = -1;
+        const cY = obj.cY;
+        const cZ = obj.cZ;
+        let chunkCounts = obj.chunkSolidCount;
+        let data = obj.data;
 
         for (let x = ix0; x <= ix1; x++) {
           const dx = x + 0.5 - bx;
+          const dx2 = dx * dx;
+          if (dx2 > maxR2) continue;
           const xOff = x * strideX;
+          const cxOff = (x >> 5) * cY;
           for (let y = iy0; y <= iy1; y++) {
             const dy = y + 0.5 - by;
+            const dxy2 = dx2 + dy * dy;
+            if (dxy2 > maxR2) continue;
             const xyOff = xOff + y * strideY;
+            const cyOff = (cxOff + (y >> 5)) * cZ;
             for (let z = iz0; z <= iz1; z++) {
+              if (chunkCounts[cyOff + (z >> 5)] === 0) {
+                z = Math.min(iz1, ((z >> 5) + 1) * RENDER_CHUNK_SIZE - 1);
+                continue;
+              }
               const idx = xyOff + z;
-              const pid = obj.data[idx];
+              const pid = data[idx];
               if (pid === 0) continue;
               const dz = z + 0.5 - bz;
-              const dist = Math.hypot(dx, dy, dz);
-              const jag = 0.8 + 0.36 * hash3(x, y, z);
-              if (dist > baseRVox * jag) continue;
+              const d2 = dxy2 + dz * dz;
+              if (d2 > maxR2) continue;
+              if (d2 > minR2) {
+                const lim = baseRVox * (0.8 + 0.36 * hash3(x, y, z));
+                if (d2 > lim * lim) continue;
+              }
 
-              obj.data[idx] = 0;
-              this.markDirtyVoxel(obj, x, y, z);
+              if (carvedHere === 0) {
+                this.ensureMutableData(obj);
+                data = obj.data;
+                chunkCounts = obj.chunkSolidCount;
+              }
+              data[idx] = 0;
+              chunkCounts[cyOff + (z >> 5)]--;
+              if (x < dMinX) dMinX = x; if (x > dMaxX) dMaxX = x;
+              if (y < dMinY) dMinY = y; if (y > dMaxY) dMaxY = y;
+              if (z < dMinZ) dMinZ = z; if (z > dMaxZ) dMaxZ = z;
               carvedHere++;
               totalCarved++;
 
               if (debrisSpawned < maxDebris && (carvedHere <= 40 || Math.random() < 0.22)) {
                 const pal = this.manifest.palette[pid] ?? [180, 175, 168, 0];
-                const lx = obj.origin.x + (x + 0.5) * vs;
-                const ly = obj.origin.y + (y + 0.5) * vs;
-                const lz = obj.origin.z + (z + 0.5) * vs;
-                const invD = dist > 0.1 ? 1 / dist : 0;
+                const lx = obj.minX + (x + 0.5) * vs;
+                const ly = obj.minY + (y + 0.5) * vs;
+                const lz = obj.minZ + (z + 0.5) * vs;
+                const invD = d2 > 0.01 ? 1 / Math.sqrt(d2) : 0;
                 const spd = Math.min(18, blastSpeed * (0.26 + Math.random() * 0.34));
 
                 if (isMirror) {
@@ -2046,6 +2534,8 @@ export class VoxelWorld {
         }
 
         if (carvedHere > 0) {
+          obj.solidCount = Math.max(0, obj.solidCount - carvedHere);
+          markDirtyBox(obj, dMinX, dMinY, dMinZ, dMaxX, dMaxY, dMaxZ);
           obj.modified = true;
           this.pendingRemeshObjs.add(obj);
           if (!obj.spec.isTerrain) {
@@ -2061,7 +2551,7 @@ export class VoxelWorld {
 
     carveStaticSet(this.spatialCells, worldCenter, false);
     if (this.mirrorActive) {
-      const mirrorCenter = this.worldToMirrorLocal(worldCenter.x, worldCenter.y, worldCenter.z, new THREE.Vector3());
+      const mirrorCenter = this.worldToMirrorLocal(worldCenter.x, worldCenter.y, worldCenter.z, this.tmpMirrorCenter);
       carveStaticSet(this.mirrorSpatialCells, mirrorCenter, true);
     }
 
@@ -2071,8 +2561,8 @@ export class VoxelWorld {
       const maxR = Math.max(dyn.halfExtents.x, dyn.halfExtents.y, dyn.halfExtents.z) + radius;
       if (dPos.distanceToSquared(worldCenter) > maxR * maxR * 1.4) continue;
 
-      const invQ = dyn.mesh.quaternion.clone().invert();
-      const locCenter = worldCenter.clone().sub(dPos).applyQuaternion(invQ);
+      const invQ = this.tmpDynInvQ.copy(dyn.mesh.quaternion).invert();
+      const locCenter = this.tmpDynLocCenter.copy(worldCenter).sub(dPos).applyQuaternion(invQ);
       const vs = dyn.voxelSize;
       const invVs = 1 / vs;
       const bx = (locCenter.x + dyn.halfExtents.x) * invVs;
@@ -2193,17 +2683,36 @@ export class VoxelWorld {
 
   private runConnectivityForObject(obj: StaticVoxelObject): void {
     obj.needsConnectivity = false;
-    const res = extractDisconnectedVoxelIslands(obj.data, obj.sx, obj.sy, obj.sz, RENDER_CHUNK_SIZE, 2, 16, obj.isMirror);
-    for (const ck of res.dirtyChunkIndices) obj.dirtyChunks.add(ck);
+    if (obj.lazyMirrorSource || obj.solidCount <= 0) return;
+    this.ensureMutableData(obj);
+    const res = extractDisconnectedVoxelIslands(
+      obj.data,
+      obj.sx,
+      obj.sy,
+      obj.sz,
+      RENDER_CHUNK_SIZE,
+      2,
+      16,
+      obj.isMirror,
+      obj.solidCount,
+      obj.chunkSolidCount
+    );
+    if (res.removedSolidCount > 0) {
+      obj.solidCount = Math.max(0, obj.solidCount - res.removedSolidCount);
+    }
+    for (const ck of res.dirtyChunkIndices) {
+      obj.dirtyChunks.add(ck);
+      if (obj.chunkColliderBuilt[ck] === 1) obj.chunkColliderBuilt[ck] = 2;
+    }
     if (obj.dirtyChunks.size > 0) {
       this.pendingRemeshObjs.add(obj);
     }
 
     const vs = obj.voxelSize;
     for (let i = 0; i < res.looseVoxelQuadruples.length; i += 4) {
-      const lx = obj.origin.x + (res.looseVoxelQuadruples[i] + 0.5) * vs;
-      const ly = obj.origin.y + (res.looseVoxelQuadruples[i + 1] + 0.5) * vs;
-      const lz = obj.origin.z + (res.looseVoxelQuadruples[i + 2] + 0.5) * vs;
+      const lx = obj.minX + (res.looseVoxelQuadruples[i] + 0.5) * vs;
+      const ly = obj.minY + (res.looseVoxelQuadruples[i + 1] + 0.5) * vs;
+      const lz = obj.minZ + (res.looseVoxelQuadruples[i + 2] + 0.5) * vs;
       const pal = this.manifest.palette[res.looseVoxelQuadruples[i + 3]] ?? [180, 175, 168, 0];
       if (obj.isMirror) {
         this.mirrorLocalToWorld(lx, ly, lz, this.tmpWorld);
@@ -2224,9 +2733,9 @@ export class VoxelWorld {
     const spawnQuat = obj.isMirror ? this.mirrorQuat.clone() : new THREE.Quaternion();
     for (const island of res.islands) {
       const localOrigin = new THREE.Vector3(
-        obj.origin.x + island.localOrigin[0] * vs,
-        obj.origin.y + island.localOrigin[1] * vs,
-        obj.origin.z + island.localOrigin[2] * vs
+        obj.minX + island.localOrigin[0] * vs,
+        obj.minY + island.localOrigin[1] * vs,
+        obj.minZ + island.localOrigin[2] * vs
       );
       const pushDir = localOrigin.clone().sub(obj.lastTriggerPos);
       if (pushDir.lengthSq() < 0.05) pushDir.set(Math.random() - 0.5, obj.isMirror ? -0.35 : 0.3, Math.random() - 0.5);
@@ -2242,88 +2751,138 @@ export class VoxelWorld {
       }
       const estMass = Math.max(8, Math.min(4800, island.solidCount * vs * vs * vs * 1.75));
       const imp = pushDir.multiplyScalar(estMass * Math.min(8, obj.lastTriggerSpeed * 0.14));
-      this.spawnDynamicVoxelIsland(island, worldOrigin, spawnQuat, vs, undefined, imp);
+      this.pendingIslandSpawns.push({
+        island,
+        worldOrigin,
+        worldQuat: spawnQuat,
+        voxelSize: vs,
+        impulse: imp,
+      });
     }
   }
 
   private processPendingUpdates(dt: number, budgetMs: number): boolean {
-    if (this.pendingRemeshObjs.size === 0 && this.pendingConnectivityObjs.size === 0) {
+    if (
+      this.pendingRemeshObjs.size === 0 &&
+      this.pendingConnectivityObjs.size === 0 &&
+      this.pendingIslandSpawns.length === 0
+    ) {
       return false;
     }
 
     const tStart = performance.now();
-    const effBudget = this.mirrorActive ? Math.max(budgetMs, 10.5) : budgetMs;
+    const effBudget = this.mirrorActive ? Math.max(budgetMs, INCURSION_FRAME_BUDGET_MS) : budgetMs;
     let didWork = false;
 
-    const remeshList = [...this.pendingRemeshObjs];
-    remeshList.sort((a, b) => Number(a.spec.isTerrain) - Number(b.spec.isTerrain));
-
-    for (const obj of remeshList) {
-      if (!obj.splitIntoChunks) {
-        this.splitIntactObjectIntoChunks(obj);
-        this.pendingRemeshObjs.delete(obj);
-        didWork = true;
-        if (performance.now() - tStart >= effBudget) break;
-        continue;
-      }
-
-      for (const cIdx of [...obj.dirtyChunks]) {
-        const cz = cIdx % obj.cZ;
-        const rem = (cIdx - cz) / obj.cZ;
-        const cy = rem % obj.cY;
-        const cx = (rem - cy) / obj.cY;
-        this.rebuildSubChunkMesh(obj, cx, cy, cz);
-        obj.dirtyChunks.delete(cIdx);
-        didWork = true;
-        if (performance.now() - tStart >= effBudget) break;
-      }
-
-      if (obj.dirtyChunks.size === 0) {
-        this.pendingRemeshObjs.delete(obj);
-      }
-      if (performance.now() - tStart >= effBudget) break;
+    let spawnedNow = 0;
+    while (this.pendingIslandSpawns.length > 0 && spawnedNow < 4) {
+      const next = this.pendingIslandSpawns.shift()!;
+      this.spawnDynamicVoxelIsland(
+        next.island,
+        next.worldOrigin,
+        next.worldQuat,
+        next.voxelSize,
+        undefined,
+        next.impulse
+      );
+      didWork = true;
+      spawnedNow++;
+      if (performance.now() - tStart >= effBudget * 0.5) break;
     }
 
-    let bfsRan = 0;
-    for (const obj of [...this.pendingConnectivityObjs]) {
+    if (this.pendingRemeshObjs.size > 0 && performance.now() - tStart < effBudget) {
+      const remeshList = [...this.pendingRemeshObjs];
+      remeshList.sort((a, b) => Number(a.spec.isTerrain) - Number(b.spec.isTerrain));
+
+      for (const obj of remeshList) {
+        if (!obj.splitIntoChunks) {
+          const finished = this.stepProgressiveSplit(obj, tStart, effBudget);
+          didWork = true;
+          if (finished && obj.dirtyChunks.size === 0) {
+            this.pendingRemeshObjs.delete(obj);
+          }
+          if (performance.now() - tStart >= effBudget) break;
+          continue;
+        }
+
+        for (const cIdx of [...obj.dirtyChunks]) {
+          const cz = cIdx % obj.cZ;
+          const rem = (cIdx - cz) / obj.cZ;
+          const cy = rem % obj.cY;
+          const cx = (rem - cy) / obj.cY;
+          this.rebuildSubChunkMesh(obj, cx, cy, cz, true);
+          obj.dirtyChunks.delete(cIdx);
+          didWork = true;
+          if (performance.now() - tStart >= effBudget) break;
+        }
+
+        if (obj.dirtyChunks.size === 0) {
+          this.pendingRemeshObjs.delete(obj);
+        }
+        if (performance.now() - tStart >= effBudget) break;
+      }
+    }
+
+    let bfsCandidate: StaticVoxelObject | null = null;
+    for (const obj of this.pendingConnectivityObjs) {
       obj.connectivityCooldown -= dt;
-      if (obj.connectivityCooldown > 0) continue;
-      if (bfsRan >= 2 && performance.now() - tStart >= effBudget) break;
-      if (didWork && bfsRan === 0 && performance.now() - tStart >= effBudget + 4.0) break;
-      this.pendingConnectivityObjs.delete(obj);
-      if (obj.needsConnectivity) {
-        this.runConnectivityForObject(obj);
-        didWork = true;
-        bfsRan++;
+      if (obj.connectivityCooldown <= 0 && !bfsCandidate) {
+        bfsCandidate = obj;
       }
-      if (performance.now() - tStart >= effBudget + 3.0) break;
+    }
+    if (bfsCandidate && (!didWork || performance.now() - tStart < 1.8)) {
+      this.pendingConnectivityObjs.delete(bfsCandidate);
+      if (bfsCandidate.needsConnectivity) {
+        this.runConnectivityForObject(bfsCandidate);
+        didWork = true;
+        while (this.pendingIslandSpawns.length > 0 && spawnedNow < 4 && performance.now() - tStart < effBudget) {
+          const next = this.pendingIslandSpawns.shift()!;
+          this.spawnDynamicVoxelIsland(
+            next.island,
+            next.worldOrigin,
+            next.worldQuat,
+            next.voxelSize,
+            undefined,
+            next.impulse
+          );
+          spawnedNow++;
+        }
+      }
     }
 
+    this.flushDirtyBatches();
     return didWork;
   }
 
   private isSolidInGridAt(cells: StaticVoxelObject[][], lx: number, ly: number, lz: number): boolean {
     if (cells.length === 0) return false;
-    const gx = Math.floor((lx - this.gridMinX) / SPATIAL_CELL_SIZE);
-    const gz = Math.floor((lz - this.gridMinZ) / SPATIAL_CELL_SIZE);
+    const gx = Math.floor((lx - this.gridMinX) * (1 / SPATIAL_CELL_SIZE));
+    const gz = Math.floor((lz - this.gridMinZ) * (1 / SPATIAL_CELL_SIZE));
     if (gx < 0 || gx >= this.gridW || gz < 0 || gz >= this.gridH) return false;
 
     const cell = cells[gz * this.gridW + gx];
-    for (let i = 0; i < cell.length; i++) {
+    const len = cell.length;
+    for (let i = 0; i < len; i++) {
       const obj = cell[i];
       if (
-        lx < obj.worldBBoxMin.x || lx >= obj.worldBBoxMax.x ||
-        ly < obj.worldBBoxMin.y || ly >= obj.worldBBoxMax.y ||
-        lz < obj.worldBBoxMin.z || lz >= obj.worldBBoxMax.z
+        obj.solidCount <= 0 ||
+        lx < obj.minX || lx >= obj.maxX ||
+        ly < obj.minY || ly >= obj.maxY ||
+        lz < obj.minZ || lz >= obj.maxZ
       ) {
         continue;
       }
-      const invVs = 1 / obj.voxelSize;
-      const vx = Math.floor((lx - obj.origin.x) * invVs);
-      const vy = Math.floor((ly - obj.origin.y) * invVs);
-      const vz = Math.floor((lz - obj.origin.z) * invVs);
+      const invVs = obj.invVoxelSize;
+      const vx = ((lx - obj.minX) * invVs) | 0;
+      const vy = ((ly - obj.minY) * invVs) | 0;
+      const vz = ((lz - obj.minZ) * invVs) | 0;
       if (vx >= 0 && vx < obj.sx && vy >= 0 && vy < obj.sy && vz >= 0 && vz < obj.sz) {
-        if (obj.data[(vx * obj.sy + vy) * obj.sz + vz] !== 0) return true;
+        const lazySrc = obj.lazyMirrorSource;
+        if (lazySrc) {
+          if (lazySrc[(vx * obj.sy + (obj.sy - 1 - vy)) * obj.sz + vz] !== 0) return true;
+        } else if (obj.data[(vx * obj.sy + vy) * obj.sz + vz] !== 0) {
+          return true;
+        }
       }
     }
     return false;
@@ -2341,7 +2900,7 @@ export class VoxelWorld {
   private testPointSolidInGrid(cells: StaticVoxelObject[][], lx: number, ly: number, lz: number, probeRadius: number): boolean {
     let found = false;
     this.forEachInGridXZ(cells, lx - probeRadius, lx + probeRadius, lz - probeRadius, lz + probeRadius, (obj) => {
-      if (found) return;
+      if (found || obj.solidCount <= 0) return;
       if (
         lx < obj.worldBBoxMin.x - probeRadius || lx > obj.worldBBoxMax.x + probeRadius ||
         ly < obj.worldBBoxMin.y - probeRadius || ly > obj.worldBBoxMax.y + probeRadius ||
@@ -2356,11 +2915,15 @@ export class VoxelWorld {
       const step = Math.max(0, Math.ceil(probeRadius * invVs));
       const strideY = obj.sz;
       const strideX = obj.sy * obj.sz;
+      const lazySrc = obj.lazyMirrorSource;
+      const buf = lazySrc ?? obj.data;
+      const sy1 = obj.sy - 1;
       for (let x = Math.max(0, cx - step); x <= Math.min(obj.sx - 1, cx + step); x++) {
         for (let y = Math.max(0, cy - step); y <= Math.min(obj.sy - 1, cy + step); y++) {
-          const row = x * strideX + y * strideY;
+          const readY = lazySrc ? sy1 - y : y;
+          const row = x * strideX + readY * strideY;
           for (let z = Math.max(0, cz - step); z <= Math.min(obj.sz - 1, cz + step); z++) {
-            if (obj.data[row + z] !== 0) {
+            if (buf[row + z] !== 0) {
               found = true;
               return;
             }
@@ -2397,6 +2960,7 @@ export class VoxelWorld {
     invDx: number, invDy: number, invDz: number,
     maxDist: number
   ): { t: number; nx: number; ny: number; nz: number } | null {
+    if (obj.solidCount <= 0) return null;
     const slab = rayAABBWithNormal(
       ox, oy, oz, invDx, invDy, invDz,
       obj.worldBBoxMin.x, obj.worldBBoxMin.y, obj.worldBBoxMin.z,
@@ -2442,9 +3006,13 @@ export class VoxelWorld {
     let nx = slab[2], ny = slab[3], nz = slab[4];
     let tCur = tStart;
     const maxSteps = sx + sy + sz + 4;
+    const lazySrc = obj.lazyMirrorSource;
+    const buf = lazySrc ?? obj.data;
+    const sy1 = sy - 1;
 
     for (let s = 0; s < maxSteps; s++) {
-      if (obj.data[vx * strideX + vy * strideY + vz] !== 0) {
+      const readY = lazySrc ? sy1 - vy : vy;
+      if (buf[vx * strideX + readY * strideY + vz] !== 0) {
         return { t: tCur, nx, ny, nz };
       }
 
@@ -2785,7 +3353,7 @@ export class VoxelWorld {
 
   private breachVoxelsBeforePhysicsStep(subDt: number): Map<number, ProjectileStepSnapshot> {
     const preSnap = new Map<number, ProjectileStepSnapshot>();
-    const samplePt = new THREE.Vector3();
+    const samplePt = this.tmpSamplePt;
 
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const pr = this.projectiles[i];
@@ -2930,19 +3498,28 @@ export class VoxelWorld {
       const preSnap = this.breachVoxelsBeforePhysicsStep(subDt);
 
       if (!this.zeroGravityActive) {
+        const colDeadline = performance.now() + COLLIDER_BUILD_BUDGET_MS;
         for (const dyn of this.dynamicBodies.values()) {
           if (dyn.removed || dyn.body.isSleeping()) continue;
           const t = dyn.body.translation();
-          const padX = dyn.halfExtents.x + 4.0;
-          const padY = dyn.halfExtents.y + 4.5;
-          const padZ = dyn.halfExtents.z + 4.0;
-          this.ensureCollidersInAABB(t.x - padX, t.y - padY, t.z - padZ, t.x + padX, t.y + padY, t.z + padZ);
+          const dmx = t.x - dyn.lastColX;
+          const dmy = t.y - dyn.lastColY;
+          const dmz = t.z - dyn.lastColZ;
+          if (dmx * dmx + dmy * dmy + dmz * dmz < 2.0) continue;
+          const padX = dyn.halfExtents.x + 4.5;
+          const padY = dyn.halfExtents.y + 5.0;
+          const padZ = dyn.halfExtents.z + 4.5;
+          if (this.ensureCollidersInAABB(t.x - padX, t.y - padY, t.z - padZ, t.x + padX, t.y + padY, t.z + padZ, colDeadline)) {
+            dyn.lastColX = t.x;
+            dyn.lastColY = t.y;
+            dyn.lastColZ = t.z;
+          }
         }
         for (const pr of this.projectiles) {
           if (pr.isMeteor || pr.isBreacher) continue;
           const t = pr.body.translation();
           const pad = pr.radius + 4.0;
-          this.ensureCollidersInAABB(t.x - pad, t.y - pad, t.z - pad, t.x + pad, t.y + pad, t.z + pad);
+          this.ensureCollidersInAABB(t.x - pad, t.y - pad, t.z - pad, t.x + pad, t.y + pad, t.z + pad, colDeadline);
         }
       }
 
@@ -3041,6 +3618,7 @@ export class VoxelWorld {
 
     this.pendingRemeshObjs.clear();
     this.pendingConnectivityObjs.clear();
+    this.pendingIslandSpawns.length = 0;
 
     for (const slot of this.activeColliderSlots) {
       this.removeSubChunkColliders(slot.obj, slot.cIdx);
@@ -3048,15 +3626,24 @@ export class VoxelWorld {
     this.activeColliderSlots = [];
 
     for (const obj of this.staticObjects) {
-      if (!obj.modified && !obj.splitIntoChunks && obj.intactMesh) continue;
-      obj.data.set(obj.originalData);
+      if (!obj.modified && !obj.splitIntoChunks && !obj.batchHidden && obj.splitCursor === 0) continue;
+      obj.data = obj.originalData;
+      obj.solidCount = obj.originalSolidCount;
+      obj.chunkSolidCount = obj.originalChunkSolidCount;
       obj.modified = false;
       obj.needsConnectivity = false;
       obj.connectivityCooldown = 0;
       obj.solidMinY = 0;
       obj.solidMaxY = obj.sy - 1;
       obj.dirtyChunks.clear();
+      obj.splitCursor = 0;
+      obj.batchHidden = obj.batchBucketIdx < 0;
 
+      if (obj.intactMesh) {
+        obj.group.remove(obj.intactMesh);
+        obj.intactMesh.geometry.dispose();
+        obj.intactMesh = null;
+      }
       for (let i = 0; i < obj.chunkMeshes.length; i++) {
         const m = obj.chunkMeshes[i];
         if (m) {
@@ -3064,12 +3651,22 @@ export class VoxelWorld {
           m.geometry.dispose();
           obj.chunkMeshes[i] = null;
         }
-        if (obj.chunkColliderBuilt[i] === 1) {
+        if (obj.chunkColliderBuilt[i] !== 0) {
           this.removeSubChunkColliders(obj, i);
         }
       }
       obj.splitIntoChunks = false;
-      this.buildIntactMesh(obj);
+    }
+
+    for (let b = 0; b < SPATIAL_BUCKET_COUNT; b++) {
+      const bucket = this.batchBuckets[b];
+      if (!bucket || !bucket.originalIndices) continue;
+      bucket.indexArray.set(bucket.originalIndices);
+      bucket.indexAttr.clearUpdateRanges();
+      bucket.indexAttr.needsUpdate = true;
+      bucket.dirty = false;
+      bucket.dirtyMin = bucket.indexArray.length;
+      bucket.dirtyMax = 0;
     }
   }
 }
