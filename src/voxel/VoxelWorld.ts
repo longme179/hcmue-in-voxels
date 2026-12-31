@@ -3,10 +3,11 @@ import { ClippingGroup, type WebGPURenderer } from 'three/webgpu';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { ASSET_MANIFEST, withCacheBust } from '../assetManifest';
 import type { LoadProgress } from '../types';
-import { SparseChunkGrid, type DirtyBoundsXZ } from './SparseChunkGrid';
+import { BUILD_PALETTE, BUILD_VOXEL_SIZE, SparseChunkGrid, type DirtyBoundsXZ } from './SparseChunkGrid';
+import { RuntimeWorkerPool, type RuntimeWorkerStats } from './RuntimeWorkerPool';
 import { extractDisconnectedVoxelIslands, splitDynamicVoxelGrid } from './VoxelConnectivity';
 import { VoxelDebrisPool } from './VoxelDebrisPool';
-import { buildGreedyVoxelGeometry } from './VoxelGreedyMesher';
+import { buildGreedyVoxelGeometry, rawToBufferGeometry } from './VoxelGreedyMesher';
 import {
   SPATIAL_BUCKET_COUNT,
   decodeAndMeshBucketsInWorkers,
@@ -60,6 +61,7 @@ interface PendingIslandSpawn {
   worldQuat: THREE.Quaternion;
   voxelSize: number;
   impulse: THREE.Vector3;
+  palette?: [r: number, g: number, b: number, kind: number][];
 }
 
 export interface StaticVoxelObject {
@@ -95,12 +97,16 @@ export interface StaticVoxelObject {
   batchHidden: boolean;
   splitIntoChunks: boolean;
   splitCursor: number;
+  splitPendingChunks: number;
   chunkMeshes: (THREE.Mesh | null)[];
+  chunkMeshRevs: Uint32Array;
   chunkColliders: RAPIER.Collider[][];
   chunkColliderBuilt: Uint8Array;
   chunkColliderLastUsed: Float32Array;
   dirtyChunks: Set<number>;
   modified: boolean;
+  editVersion: number;
+  bfsInFlight: boolean;
   needsConnectivity: boolean;
   connectivityCooldown: number;
   lastTriggerPos: THREE.Vector3;
@@ -120,6 +126,7 @@ export interface DynamicVoxelBody {
   voxelSize: number;
   data: Uint8Array;
   solidCount: number;
+  palette: [r: number, g: number, b: number, kind: number][];
   mesh: THREE.Mesh;
   body: RAPIER.RigidBody;
   halfExtents: THREE.Vector3;
@@ -358,6 +365,9 @@ export class VoxelWorld {
   private activeColliderSlots: ActiveColliderSlot[] = [];
   private simTime = 0;
   private evictTimer = 0;
+  public readonly runtimeWorkers = new RuntimeWorkerPool();
+  private resetEpoch = 0;
+  private asyncSceneMutated = false;
 
   private scene: THREE.Scene;
   private tmpVec = new THREE.Vector3();
@@ -442,6 +452,14 @@ export class VoxelWorld {
 
   public initRenderer(renderer: WebGPURenderer): void {
     this.debris.initRenderer(renderer);
+  }
+
+  public getRuntimeWorkerStats(): RuntimeWorkerStats {
+    return this.runtimeWorkers.getStats();
+  }
+
+  public disposeWorkers(): void {
+    this.runtimeWorkers.dispose();
   }
 
   private static validateVoxelPayload(
@@ -553,6 +571,7 @@ export class VoxelWorld {
   ): void {
     this.manifest = bundle.manifest;
     this.buildPhysicsWorld();
+    this.runtimeWorkers.configurePalettes(this.manifest.palette, BUILD_PALETTE);
 
     const shapes = this.manifest.shapes;
     const shapeDataList = bundle.meshResult.shapes;
@@ -612,12 +631,16 @@ export class VoxelWorld {
         batchHidden: sd.bucketIdx < 0,
         splitIntoChunks: false,
         splitCursor: 0,
+        splitPendingChunks: 0,
         chunkMeshes: new Array<THREE.Mesh | null>(totalChunks).fill(null),
+        chunkMeshRevs: new Uint32Array(totalChunks),
         chunkColliders: Array.from({ length: totalChunks }, () => []),
         chunkColliderBuilt: new Uint8Array(totalChunks),
         chunkColliderLastUsed: new Float32Array(totalChunks),
         dirtyChunks: new Set<number>(),
         modified: false,
+        editVersion: 0,
+        bfsInFlight: false,
         needsConnectivity: false,
         connectivityCooldown: 0,
         lastTriggerPos: new THREE.Vector3(),
@@ -951,6 +974,9 @@ export class VoxelWorld {
     obj.solidMinY = 1;
     obj.solidMaxY = 0;
     obj.modified = true;
+    obj.editVersion++;
+    obj.bfsInFlight = false;
+    obj.splitPendingChunks = 0;
     obj.needsConnectivity = false;
     obj.dirtyChunks.clear();
     this.pendingRemeshObjs.delete(obj);
@@ -1338,12 +1364,16 @@ export class VoxelWorld {
         batchHidden: src.batchBucketIdx < 0,
         splitIntoChunks: false,
         splitCursor: 0,
+        splitPendingChunks: 0,
         chunkMeshes: new Array<THREE.Mesh | null>(totalChunks).fill(null),
+        chunkMeshRevs: new Uint32Array(totalChunks),
         chunkColliders: Array.from({ length: totalChunks }, () => []),
         chunkColliderBuilt: new Uint8Array(totalChunks),
         chunkColliderLastUsed: new Float32Array(totalChunks),
         dirtyChunks: new Set<number>(),
         modified: false,
+        editVersion: 0,
+        bfsInFlight: false,
         needsConnectivity: false,
         connectivityCooldown: 0,
         lastTriggerPos: new THREE.Vector3(),
@@ -1416,6 +1446,10 @@ export class VoxelWorld {
     }
 
     for (const mObj of this.mirrorObjects) {
+      mObj.solidCount = 0;
+      mObj.editVersion++;
+      mObj.bfsInFlight = false;
+      mObj.splitPendingChunks = 0;
       this.pendingRemeshObjs.delete(mObj);
       this.pendingConnectivityObjs.delete(mObj);
       if (mObj.intactMesh) {
@@ -1784,6 +1818,7 @@ export class VoxelWorld {
     if (carvedFine > 0) {
       markDirtyBox(fine, fDirtyMinX, fDirtyMinY, fDirtyMinZ, fDirtyMaxX, fDirtyMaxY, fDirtyMaxZ);
       fine.modified = true;
+      fine.editVersion++;
       if (fine.solidCount <= 0 || fDirtyMinY <= fine.solidMinY || fDirtyMaxY >= fine.solidMaxY) {
         this.trimObjectSolidYBounds(fine);
       }
@@ -1805,6 +1840,7 @@ export class VoxelWorld {
     if (carvedOther > 0) {
       markDirtyBox(other, oDirtyMinX, oDirtyMinY, oDirtyMinZ, oDirtyMaxX, oDirtyMaxY, oDirtyMaxZ);
       other.modified = true;
+      other.editVersion++;
       if (other.solidCount <= 0 || oDirtyMinY <= other.solidMinY || oDirtyMaxY >= other.solidMaxY) {
         this.trimObjectSolidYBounds(other);
       }
@@ -2210,29 +2246,105 @@ export class VoxelWorld {
     }
   }
 
-  private rebuildSubChunkMesh(obj: StaticVoxelObject, cx: number, cy: number, cz: number, visible = true): void {
-    const cIdx = (cx * obj.cY + cy) * obj.cZ + cz;
+  private attachSubChunkMesh(
+    obj: StaticVoxelObject,
+    cIdx: number,
+    geo: THREE.BufferGeometry | null,
+    visible: boolean
+  ): void {
     const oldMesh = obj.chunkMeshes[cIdx];
     if (oldMesh) {
       obj.group.remove(oldMesh);
       oldMesh.geometry.dispose();
       obj.chunkMeshes[cIdx] = null;
     }
+    if (!geo) return;
+
+    const mesh = new THREE.Mesh(geo, obj.isMirror ? this.mirrorVoxelMat : this.sharedVoxelMat);
+    mesh.castShadow = !obj.spec.isTerrain || obj.voxelSize < 1.5;
+    mesh.receiveShadow = true;
+    mesh.visible = visible;
+    mesh.userData.staticVoxelObj = obj;
+    obj.group.add(mesh);
+    obj.chunkMeshes[cIdx] = mesh;
+  }
+
+  private finalizeObjectSplit(obj: StaticVoxelObject): void {
+    if (obj.splitIntoChunks) return;
+    this.hideObjectInBatch(obj);
+    if (obj.intactMesh) {
+      obj.group.remove(obj.intactMesh);
+      obj.intactMesh.geometry.dispose();
+      obj.intactMesh = null;
+    }
+    for (let i = 0; i < obj.chunkMeshes.length; i++) {
+      const m = obj.chunkMeshes[i];
+      if (m) m.visible = true;
+    }
+    obj.splitIntoChunks = true;
+    this.flushDirtyBatches();
+    this.asyncSceneMutated = true;
+  }
+
+  private rebuildSubChunkMesh(
+    obj: StaticVoxelObject,
+    cx: number,
+    cy: number,
+    cz: number,
+    visible = true,
+    onAsyncDone?: () => void
+  ): boolean {
+    const cIdx = (cx * obj.cY + cy) * obj.cZ + cz;
+    const rev = ++obj.chunkMeshRevs[cIdx];
 
     if (obj.lazyMirrorSource) {
       this.ensureMirrorDataMaterialized(obj);
     }
 
+    if (obj.chunkColliderBuilt[cIdx] === 1) {
+      obj.chunkColliderBuilt[cIdx] = 2;
+    }
+
     if (obj.chunkSolidCount[cIdx] === 0) {
+      this.attachSubChunkMesh(obj, cIdx, null, visible);
       if (obj.chunkColliderBuilt[cIdx] !== 0) {
         this.removeSubChunkColliders(obj, cIdx);
       }
-      return;
+      return false;
     }
 
     const x0 = cx * RENDER_CHUNK_SIZE;
     const y0 = cy * RENDER_CHUNK_SIZE;
     const z0 = cz * RENDER_CHUNK_SIZE;
+
+    if (this.runtimeWorkers.isAvailable()) {
+      const epoch = this.resetEpoch;
+      const dispatched = this.runtimeWorkers.dispatchSubChunkRemesh(
+        obj.data,
+        obj.sx,
+        obj.sy,
+        obj.sz,
+        obj.voxelSize,
+        x0,
+        y0,
+        z0,
+        x0 + RENDER_CHUNK_SIZE,
+        y0 + RENDER_CHUNK_SIZE,
+        z0 + RENDER_CHUNK_SIZE,
+        'manifest',
+        (raw) => {
+          if (epoch !== this.resetEpoch) return;
+          if (obj.solidCount > 0 && rev === obj.chunkMeshRevs[cIdx]) {
+            const geo = raw ? rawToBufferGeometry(raw) : null;
+            this.attachSubChunkMesh(obj, cIdx, geo, obj.splitIntoChunks ? true : visible);
+            this.asyncSceneMutated = true;
+          }
+          onAsyncDone?.();
+        }
+      );
+      if (dispatched) return true;
+    }
+
     const geo = buildGreedyVoxelGeometry(
       obj.data,
       obj.sx,
@@ -2247,23 +2359,11 @@ export class VoxelWorld {
       y0 + RENDER_CHUNK_SIZE,
       z0 + RENDER_CHUNK_SIZE
     );
-
-    if (obj.chunkColliderBuilt[cIdx] === 1) {
-      obj.chunkColliderBuilt[cIdx] = 2;
-    }
-
-    if (!geo) return;
-
-    const mesh = new THREE.Mesh(geo, obj.isMirror ? this.mirrorVoxelMat : this.sharedVoxelMat);
-    mesh.castShadow = !obj.spec.isTerrain || obj.voxelSize < 1.5;
-    mesh.receiveShadow = true;
-    mesh.visible = visible;
-    mesh.userData.staticVoxelObj = obj;
-    obj.group.add(mesh);
-    obj.chunkMeshes[cIdx] = mesh;
+    this.attachSubChunkMesh(obj, cIdx, geo, visible);
+    return false;
   }
 
-  private stepProgressiveSplit(obj: StaticVoxelObject, tStart: number, budgetMs: number): boolean {
+  private stepProgressiveSplit(obj: StaticVoxelObject, tStart: number, budgetMs: number): { finished: boolean; didWork: boolean } {
     if (obj.lazyMirrorSource) {
       this.ensureMirrorDataMaterialized(obj);
     }
@@ -2280,26 +2380,30 @@ export class VoxelWorld {
       const rem = (cIdx - cz) / obj.cZ;
       const cy = rem % obj.cY;
       const cx = (rem - cy) / obj.cY;
-      this.rebuildSubChunkMesh(obj, cx, cy, cz, false);
+      let trackedPending = false;
+      const isAsync = this.rebuildSubChunkMesh(obj, cx, cy, cz, false, () => {
+        if (!trackedPending) return;
+        obj.splitPendingChunks = Math.max(0, obj.splitPendingChunks - 1);
+        if (!obj.splitIntoChunks && obj.splitCursor >= totalChunks && obj.splitPendingChunks === 0) {
+          this.finalizeObjectSplit(obj);
+        }
+      });
+      if (isAsync) {
+        trackedPending = true;
+        obj.splitPendingChunks++;
+      }
       obj.dirtyChunks.delete(cIdx);
       builtThisTick++;
       if (builtThisTick >= 1 && performance.now() - tStart >= budgetMs) {
-        return false;
+        return { finished: false, didWork: true };
       }
     }
 
-    this.hideObjectInBatch(obj);
-    if (obj.intactMesh) {
-      obj.group.remove(obj.intactMesh);
-      obj.intactMesh.geometry.dispose();
-      obj.intactMesh = null;
+    if (obj.splitPendingChunks === 0) {
+      this.finalizeObjectSplit(obj);
+      return { finished: true, didWork: true };
     }
-    for (let i = 0; i < obj.chunkMeshes.length; i++) {
-      const m = obj.chunkMeshes[i];
-      if (m) m.visible = true;
-    }
-    obj.splitIntoChunks = true;
-    return true;
+    return { finished: false, didWork: builtThisTick > 0 };
   }
 
   private enforceDynamicBudget(): void {
@@ -2333,20 +2437,25 @@ export class VoxelWorld {
     voxelSize: number,
     initialVel?: THREE.Vector3,
     impulse?: THREE.Vector3,
-    opts?: { singleCollider?: boolean; zeroG?: boolean }
+    opts?: {
+      singleCollider?: boolean;
+      zeroG?: boolean;
+      palette?: [r: number, g: number, b: number, kind: number][];
+    }
   ): DynamicVoxelBody | null {
     this.enforceDynamicBudget();
     const [sx, sy, sz] = island.dims;
     const halfX = sx * voxelSize * 0.5;
     const halfY = sy * voxelSize * 0.5;
     const halfZ = sz * voxelSize * 0.5;
+    const pal = opts?.palette ?? this.manifest.palette;
 
     const geo = buildGreedyVoxelGeometry(
       island.data,
       sx,
       sy,
       sz,
-      this.manifest.palette,
+      pal,
       voxelSize,
       0, 0, 0, sx, sy, sz,
       -halfX, -halfY, -halfZ
@@ -2469,6 +2578,7 @@ export class VoxelWorld {
       voxelSize,
       data: island.data,
       solidCount: island.solidCount,
+      palette: pal,
       mesh,
       body,
       halfExtents: new THREE.Vector3(halfX, halfY, halfZ),
@@ -2638,6 +2748,7 @@ export class VoxelWorld {
           obj.solidCount = Math.max(0, obj.solidCount - carvedHere);
           markDirtyBox(obj, dMinX, dMinY, dMinZ, dMaxX, dMaxY, dMaxZ);
           obj.modified = true;
+          obj.editVersion++;
           this.pendingRemeshObjs.add(obj);
           if (!obj.spec.isTerrain) {
             obj.needsConnectivity = true;
@@ -2660,6 +2771,24 @@ export class VoxelWorld {
       this.world
     );
     totalCarved += carvedSparse;
+
+    if (
+      carvedSparse > 0 ||
+      (totalCarved > 0 &&
+        this.sparseGrid.hasChunksNearAABB(
+          worldCenter.x - rPad - 1.2,
+          worldCenter.y - rPad - 1.2,
+          worldCenter.z - rPad - 1.2,
+          worldCenter.x + rPad + 1.2,
+          worldCenter.y + rPad + 1.2,
+          worldCenter.z + rPad + 1.2
+        ))
+    ) {
+      this.sparseGrid.needsConnectivity = true;
+      this.sparseGrid.connectivityCooldown = CONNECTIVITY_COALESCE_SEC;
+      this.sparseGrid.lastTriggerPos.copy(worldCenter);
+      this.sparseGrid.lastTriggerSpeed = blastSpeed;
+    }
 
     if (totalCarved > 0) {
       this.onRegionChanged?.({
@@ -2718,7 +2847,7 @@ export class VoxelWorld {
             totalCarved++;
 
             if (debrisSpawned < maxDebris + 40) {
-              const pal = this.manifest.palette[pid] ?? [180, 175, 168, 0];
+              const pal = dyn.palette[pid] ?? [180, 175, 168, 0];
               this.tmpVec
                 .set((x + 0.5) * vs - dyn.halfExtents.x, (y + 0.5) * vs - dyn.halfExtents.y, (z + 0.5) * vs - dyn.halfExtents.z)
                 .applyQuaternion(dyn.mesh.quaternion)
@@ -2773,7 +2902,7 @@ export class VoxelWorld {
       const lx = (looseVoxelQuadruples[i] + 0.5) * vs - he.x;
       const ly = (looseVoxelQuadruples[i + 1] + 0.5) * vs - he.y;
       const lz = (looseVoxelQuadruples[i + 2] + 0.5) * vs - he.z;
-      const pal = this.manifest.palette[looseVoxelQuadruples[i + 3]] ?? [180, 175, 168, 0];
+      const pal = dyn.palette[looseVoxelQuadruples[i + 3]] ?? [180, 175, 168, 0];
       this.tmpVec.set(lx, ly, lz).applyQuaternion(curQuat).add(curPos);
       this.debris.spawnVoxel(
         this.tmpVec.x, this.tmpVec.y, this.tmpVec.z,
@@ -2798,28 +2927,38 @@ export class VoxelWorld {
       this.spawnDynamicVoxelIsland(p, pieceOrigin, curQuat, vs, curVel.clone().multiplyScalar(0.55), imp, {
         singleCollider: this.zeroGravityActive,
         zeroG: this.zeroGravityActive,
+        palette: dyn.palette,
       });
     }
   }
 
-  private runConnectivityForObject(obj: StaticVoxelObject): void {
-    obj.needsConnectivity = false;
-    if (obj.lazyMirrorSource || obj.solidCount <= 0) return;
-    this.ensureMutableData(obj);
-    const res = extractDisconnectedVoxelIslands(
-      obj.data,
-      obj.sx,
-      obj.sy,
-      obj.sz,
-      RENDER_CHUNK_SIZE,
-      2,
-      16,
-      obj.isMirror,
-      obj.solidCount,
-      obj.chunkSolidCount
-    );
+  private applyConnectivityResultForObject(
+    obj: StaticVoxelObject,
+    res: {
+      removedSolidCount: number;
+      dirtyChunkIndices: Iterable<number>;
+      islands: DetachedVoxelIsland[];
+      looseVoxelQuadruples: number[];
+    }
+  ): void {
     if (res.removedSolidCount > 0) {
       obj.solidCount = Math.max(0, obj.solidCount - res.removedSolidCount);
+      if (
+        !obj.isMirror &&
+        this.sparseGrid.hasChunksNearAABB(
+          obj.minX - 1.2,
+          obj.minY - 1.2,
+          obj.minZ - 1.2,
+          obj.maxX + 1.2,
+          obj.maxY + 1.2,
+          obj.maxZ + 1.2
+        )
+      ) {
+        this.sparseGrid.needsConnectivity = true;
+        this.sparseGrid.connectivityCooldown = CONNECTIVITY_COALESCE_SEC;
+        this.sparseGrid.lastTriggerPos.copy(obj.lastTriggerPos);
+        this.sparseGrid.lastTriggerSpeed = obj.lastTriggerSpeed;
+      }
     }
     for (const ck of res.dirtyChunkIndices) {
       obj.dirtyChunks.add(ck);
@@ -2882,11 +3021,119 @@ export class VoxelWorld {
     }
   }
 
+  private runConnectivityForObject(obj: StaticVoxelObject): void {
+    if (obj.bfsInFlight) return;
+    obj.needsConnectivity = false;
+    if (obj.lazyMirrorSource || obj.solidCount <= 0) return;
+    this.ensureMutableData(obj);
+
+    if (this.runtimeWorkers.isAvailable()) {
+      const epoch = this.resetEpoch;
+      const version = obj.editVersion;
+      obj.bfsInFlight = true;
+      const dispatched = this.runtimeWorkers.dispatchConnectivity(
+        obj.data,
+        obj.chunkSolidCount,
+        obj.sx,
+        obj.sy,
+        obj.sz,
+        RENDER_CHUNK_SIZE,
+        2,
+        16,
+        obj.isMirror,
+        obj.solidCount,
+        (res) => {
+          if (epoch !== this.resetEpoch) return;
+          obj.bfsInFlight = false;
+          if (obj.solidCount <= 0) return;
+          if (obj.editVersion !== version) {
+            obj.needsConnectivity = true;
+            obj.connectivityCooldown = 0.05;
+            this.pendingConnectivityObjs.add(obj);
+            return;
+          }
+          if (!res || res.removedSolidCount === 0) return;
+          obj.data = res.updatedData;
+          obj.chunkSolidCount = res.updatedChunkSolidCount;
+          this.applyConnectivityResultForObject(obj, res);
+          this.asyncSceneMutated = true;
+        }
+      );
+      if (dispatched) return;
+      obj.bfsInFlight = false;
+    }
+
+    const res = extractDisconnectedVoxelIslands(
+      obj.data,
+      obj.sx,
+      obj.sy,
+      obj.sz,
+      RENDER_CHUNK_SIZE,
+      2,
+      16,
+      obj.isMirror,
+      obj.solidCount,
+      obj.chunkSolidCount
+    );
+    this.applyConnectivityResultForObject(obj, res);
+  }
+
+  private runConnectivityForSparseGrid(): void {
+    const res = this.sparseGrid.extractDetachedIslands(
+      (wx, wy, wz) => this.isSolidInGridAt(this.spatialCells, wx, wy, wz),
+      this.world,
+      6
+    );
+    if (res.removedCount === 0) return;
+
+    for (let i = 0; i < res.looseVoxels.length; i++) {
+      const lv = res.looseVoxels[i];
+      this.debris.spawnVoxel(
+        lv.x,
+        lv.y,
+        lv.z,
+        (Math.random() - 0.5) * 5,
+        1.5 + Math.random() * 3.5,
+        (Math.random() - 0.5) * 5,
+        BUILD_VOXEL_SIZE,
+        lv.rgb[0],
+        lv.rgb[1],
+        lv.rgb[2]
+      );
+    }
+
+    const identityQuat = new THREE.Quaternion();
+    for (const island of res.islands) {
+      const worldOrigin = new THREE.Vector3(
+        island.localOrigin[0] * BUILD_VOXEL_SIZE,
+        island.localOrigin[1] * BUILD_VOXEL_SIZE,
+        island.localOrigin[2] * BUILD_VOXEL_SIZE
+      );
+      const pushDir = worldOrigin.clone().sub(this.sparseGrid.lastTriggerPos);
+      if (pushDir.lengthSq() < 0.05) pushDir.set(Math.random() - 0.5, 0.3, Math.random() - 0.5);
+      pushDir.normalize();
+      const estMass = Math.max(
+        8,
+        Math.min(4800, island.solidCount * BUILD_VOXEL_SIZE * BUILD_VOXEL_SIZE * BUILD_VOXEL_SIZE * 1.75)
+      );
+      const imp = pushDir.multiplyScalar(estMass * Math.min(8, this.sparseGrid.lastTriggerSpeed * 0.14));
+      this.pendingIslandSpawns.push({
+        island,
+        worldOrigin,
+        worldQuat: identityQuat.clone(),
+        voxelSize: BUILD_VOXEL_SIZE,
+        impulse: imp,
+        palette: BUILD_PALETTE,
+      });
+    }
+  }
+
   private processPendingUpdates(dt: number, budgetMs: number): boolean {
     if (
       this.pendingRemeshObjs.size === 0 &&
       this.pendingConnectivityObjs.size === 0 &&
-      this.pendingIslandSpawns.length === 0
+      this.pendingIslandSpawns.length === 0 &&
+      !this.sparseGrid.needsConnectivity
     ) {
       return false;
     }
@@ -2904,7 +3151,8 @@ export class VoxelWorld {
         next.worldQuat,
         next.voxelSize,
         undefined,
-        next.impulse
+        next.impulse,
+        next.palette ? { palette: next.palette } : undefined
       );
       didWork = true;
       spawnedNow++;
@@ -2917,9 +3165,9 @@ export class VoxelWorld {
 
       for (const obj of remeshList) {
         if (!obj.splitIntoChunks) {
-          const finished = this.stepProgressiveSplit(obj, tStart, effBudget);
-          didWork = true;
-          if (finished && obj.dirtyChunks.size === 0) {
+          const splitRes = this.stepProgressiveSplit(obj, tStart, effBudget);
+          if (splitRes.didWork) didWork = true;
+          if (splitRes.finished && obj.dirtyChunks.size === 0) {
             this.pendingRemeshObjs.delete(obj);
           }
           if (performance.now() - tStart >= effBudget) break;
@@ -2946,6 +3194,7 @@ export class VoxelWorld {
 
     let bfsCandidate: StaticVoxelObject | null = null;
     for (const obj of this.pendingConnectivityObjs) {
+      if (obj.bfsInFlight) continue;
       obj.connectivityCooldown -= dt;
       if (obj.connectivityCooldown <= 0 && !bfsCandidate) {
         bfsCandidate = obj;
@@ -2964,7 +3213,29 @@ export class VoxelWorld {
             next.worldQuat,
             next.voxelSize,
             undefined,
-            next.impulse
+            next.impulse,
+            next.palette ? { palette: next.palette } : undefined
+          );
+          spawnedNow++;
+        }
+      }
+    }
+
+    if (this.sparseGrid.needsConnectivity) {
+      this.sparseGrid.connectivityCooldown -= dt;
+      if (this.sparseGrid.connectivityCooldown <= 0 && (!didWork || performance.now() - tStart < 2.2)) {
+        this.runConnectivityForSparseGrid();
+        didWork = true;
+        while (this.pendingIslandSpawns.length > 0 && spawnedNow < 4 && performance.now() - tStart < effBudget) {
+          const next = this.pendingIslandSpawns.shift()!;
+          this.spawnDynamicVoxelIsland(
+            next.island,
+            next.worldOrigin,
+            next.worldQuat,
+            next.voxelSize,
+            undefined,
+            next.impulse,
+            next.palette ? { palette: next.palette } : undefined
           );
           spawnedNow++;
         }
@@ -3654,6 +3925,10 @@ export class VoxelWorld {
     this.simTime += subDt;
 
     let sceneMutated = this.processPendingUpdates(subDt, FRAME_WORK_BUDGET_MS);
+    if (this.asyncSceneMutated) {
+      this.asyncSceneMutated = false;
+      sceneMutated = true;
+    }
     if (this.sparseGrid.flushDirtyMeshes(this.world)) {
       sceneMutated = true;
     }
@@ -3770,6 +4045,10 @@ export class VoxelWorld {
   }
 
   public reset(): void {
+    this.resetEpoch++;
+    this.asyncSceneMutated = false;
+    this.sparseGrid.needsConnectivity = false;
+    this.sparseGrid.connectivityCooldown = 0;
     this.shatterQueue = [];
     this.shatterQueueBuilt = false;
     this.setZeroGravity(false);
@@ -3796,17 +4075,30 @@ export class VoxelWorld {
     this.activeColliderSlots = [];
 
     for (const obj of this.staticObjects) {
-      if (!obj.modified && !obj.splitIntoChunks && !obj.batchHidden && obj.splitCursor === 0) continue;
+      if (
+        !obj.modified &&
+        !obj.splitIntoChunks &&
+        !obj.batchHidden &&
+        obj.splitCursor === 0 &&
+        obj.splitPendingChunks === 0 &&
+        !obj.bfsInFlight
+      ) {
+        continue;
+      }
       obj.data = obj.originalData;
       obj.solidCount = obj.originalSolidCount;
       obj.chunkSolidCount = obj.originalChunkSolidCount;
       obj.modified = false;
+      obj.editVersion++;
+      obj.bfsInFlight = false;
       obj.needsConnectivity = false;
       obj.connectivityCooldown = 0;
       obj.solidMinY = 0;
       obj.solidMaxY = obj.sy - 1;
       obj.dirtyChunks.clear();
       obj.splitCursor = 0;
+      obj.splitPendingChunks = 0;
+      obj.chunkMeshRevs.fill(0);
       obj.batchHidden = obj.batchBucketIdx < 0;
 
       if (obj.intactMesh) {

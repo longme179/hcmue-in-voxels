@@ -4,6 +4,7 @@ import { BUILD_MATERIALS, type BuildBrushSize, type BuildMaterialId } from '../t
 import { ChunkStorage, decodeChunkRle, encodeChunkRle, type StoredChunkRecord } from './ChunkStorage';
 import type { VoxelDebrisPool } from './VoxelDebrisPool';
 import { buildGreedyVoxelGeometry } from './VoxelGreedyMesher';
+import type { DetachedVoxelIsland } from './VoxelTypes';
 
 export const SPARSE_CHUNK_SIZE = 32;
 export const SPARSE_CHUNK_SHIFT = 5;
@@ -16,11 +17,20 @@ const MAX_EDIT_RADIUS_M = 460;
 const MIN_EDIT_Y_M = -140;
 const MAX_EDIT_Y_M = 280;
 const SAVE_DEBOUNCE_MS = 220;
+const PACK_OFFSET = 2048;
+const PACK_STRIDE_Y = 4096;
+const PACK_STRIDE_X = 4096 * 4096;
 
-const BUILD_PALETTE: [r: number, g: number, b: number, kind: number][] = [
+export const BUILD_PALETTE: [r: number, g: number, b: number, kind: number][] = [
   [0, 0, 0, 0],
   ...BUILD_MATERIALS.map((m): [number, number, number, number] => [m.rgb[0], m.rgb[1], m.rgb[2], 0]),
 ];
+
+export interface DetachedSparseResult {
+  islands: DetachedVoxelIsland[];
+  looseVoxels: { x: number; y: number; z: number; rgb: [number, number, number] }[];
+  removedCount: number;
+}
 
 export interface SparseVoxelChunk {
   key: string;
@@ -123,6 +133,11 @@ export class SparseChunkGrid {
   private totalSolidCount = 0;
   private persistedChunkCount = 0;
 
+  public needsConnectivity = false;
+  public connectivityCooldown = 0;
+  public lastTriggerPos = new THREE.Vector3();
+  public lastTriggerSpeed = 16;
+
   private onCountChange?: (count: number, hasSaved: boolean) => void;
   private onRegionChanged?: (bounds: DirtyBoundsXZ) => void;
 
@@ -157,6 +172,229 @@ export class SparseChunkGrid {
 
   public getActiveChunkCount(): number {
     return this.chunks.size;
+  }
+
+  public hasChunksNearAABB(
+    minX: number,
+    minY: number,
+    minZ: number,
+    maxX: number,
+    maxY: number,
+    maxZ: number
+  ): boolean {
+    if (this.chunks.size === 0) return false;
+    const cx0 = Math.floor(minX / BUILD_CHUNK_WORLD_SIZE);
+    const cx1 = Math.floor(maxX / BUILD_CHUNK_WORLD_SIZE);
+    const cz0 = Math.floor(minZ / BUILD_CHUNK_WORLD_SIZE);
+    const cz1 = Math.floor(maxZ / BUILD_CHUNK_WORLD_SIZE);
+    for (let cx = cx0; cx <= cx1; cx++) {
+      for (let cz = cz0; cz <= cz1; cz++) {
+        const col = this.columns.get(columnKey(cx, cz));
+        if (!col) continue;
+        for (let i = 0; i < col.length; i++) {
+          const ch = col[i];
+          if (ch.solidCount > 0 && ch.maxY >= minY && ch.minY <= maxY) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  public extractDetachedIslands(
+    isExternalSupportAt: (wx: number, wy: number, wz: number) => boolean,
+    world?: RAPIER.World,
+    minIslandVoxels = 6
+  ): DetachedSparseResult {
+    this.needsConnectivity = false;
+    const empty: DetachedSparseResult = { islands: [], looseVoxels: [], removedCount: 0 };
+    if (this.totalSolidCount === 0) return empty;
+
+    const total = this.totalSolidCount;
+    const vxArr = new Int32Array(total);
+    const vyArr = new Int32Array(total);
+    const vzArr = new Int32Array(total);
+    const matArr = new Uint8Array(total);
+    const keyToIdx = new Map<number, number>();
+
+    const S = SPARSE_CHUNK_SIZE;
+    let count = 0;
+    for (const ch of this.chunks.values()) {
+      if (ch.solidCount <= 0) continue;
+      const baseVx = ch.cx * S;
+      const baseVy = ch.cy * S;
+      const baseVz = ch.cz * S;
+      const data = ch.data;
+      for (let lx = 0; lx < S; lx++) {
+        const xOff = lx * S * S;
+        const gvx = baseVx + lx;
+        for (let ly = 0; ly < S; ly++) {
+          const xyOff = xOff + ly * S;
+          const gvy = baseVy + ly;
+          for (let lz = 0; lz < S; lz++) {
+            const mat = data[xyOff + lz];
+            if (mat === 0) continue;
+            const gvz = baseVz + lz;
+            const packed =
+              (gvx + PACK_OFFSET) * PACK_STRIDE_X +
+              (gvy + PACK_OFFSET) * PACK_STRIDE_Y +
+              (gvz + PACK_OFFSET);
+            vxArr[count] = gvx;
+            vyArr[count] = gvy;
+            vzArr[count] = gvz;
+            matArr[count] = mat;
+            keyToIdx.set(packed, count);
+            count++;
+          }
+        }
+      }
+    }
+
+    if (count === 0) return empty;
+
+    const visited = new Uint8Array(count);
+    const queue = new Int32Array(count);
+    let qHead = 0;
+    let qTail = 0;
+    const vs = BUILD_VOXEL_SIZE;
+
+    for (let i = 0; i < count; i++) {
+      const wx = (vxArr[i] + 0.5) * vs;
+      const wy = (vyArr[i] + 0.5) * vs;
+      const wz = (vzArr[i] + 0.5) * vs;
+      const anchored =
+        wy <= vs * 1.15 ||
+        isExternalSupportAt(wx, wy - vs, wz) ||
+        isExternalSupportAt(wx - vs, wy, wz) ||
+        isExternalSupportAt(wx + vs, wy, wz) ||
+        isExternalSupportAt(wx, wy, wz - vs) ||
+        isExternalSupportAt(wx, wy, wz + vs) ||
+        isExternalSupportAt(wx, wy + vs, wz);
+      if (anchored) {
+        visited[i] = 1;
+        queue[qTail++] = i;
+      }
+    }
+
+    const neighborOffsets = [
+      PACK_STRIDE_X,
+      -PACK_STRIDE_X,
+      PACK_STRIDE_Y,
+      -PACK_STRIDE_Y,
+      1,
+      -1,
+    ];
+
+    while (qHead < qTail) {
+      const cur = queue[qHead++];
+      const curKey =
+        (vxArr[cur] + PACK_OFFSET) * PACK_STRIDE_X +
+        (vyArr[cur] + PACK_OFFSET) * PACK_STRIDE_Y +
+        (vzArr[cur] + PACK_OFFSET);
+      for (let d = 0; d < 6; d++) {
+        const nb = keyToIdx.get(curKey + neighborOffsets[d]);
+        if (nb !== undefined && visited[nb] === 0) {
+          visited[nb] = 1;
+          queue[qTail++] = nb;
+        }
+      }
+    }
+
+    if (qTail === count) return empty;
+
+    const islands: DetachedVoxelIsland[] = [];
+    const looseVoxels: { x: number; y: number; z: number; rgb: [number, number, number] }[] = [];
+    const compIndices = new Int32Array(count);
+    let removedCount = 0;
+    let dirtyMinX = Infinity, dirtyMaxX = -Infinity, dirtyMinZ = Infinity, dirtyMaxZ = -Infinity;
+
+    for (let seed = 0; seed < count; seed++) {
+      if (visited[seed] !== 0) continue;
+
+      let cHead = 0;
+      let cTail = 0;
+      visited[seed] = 2;
+      compIndices[cTail++] = seed;
+
+      let minVx = vxArr[seed], maxVx = vxArr[seed];
+      let minVy = vyArr[seed], maxVy = vyArr[seed];
+      let minVz = vzArr[seed], maxVz = vzArr[seed];
+
+      while (cHead < cTail) {
+        const cur = compIndices[cHead++];
+        const vx = vxArr[cur], vy = vyArr[cur], vz = vzArr[cur];
+        if (vx < minVx) minVx = vx; if (vx > maxVx) maxVx = vx;
+        if (vy < minVy) minVy = vy; if (vy > maxVy) maxVy = vy;
+        if (vz < minVz) minVz = vz; if (vz > maxVz) maxVz = vz;
+
+        const curKey =
+          (vx + PACK_OFFSET) * PACK_STRIDE_X +
+          (vy + PACK_OFFSET) * PACK_STRIDE_Y +
+          (vz + PACK_OFFSET);
+        for (let d = 0; d < 6; d++) {
+          const nb = keyToIdx.get(curKey + neighborOffsets[d]);
+          if (nb !== undefined && visited[nb] === 0) {
+            visited[nb] = 2;
+            compIndices[cTail++] = nb;
+          }
+        }
+      }
+
+      for (let k = 0; k < cTail; k++) {
+        const idx = compIndices[k];
+        this.setVoxel(vxArr[idx], vyArr[idx], vzArr[idx], 0, false);
+      }
+      removedCount += cTail;
+      if (minVx * vs < dirtyMinX) dirtyMinX = minVx * vs;
+      if ((maxVx + 1) * vs > dirtyMaxX) dirtyMaxX = (maxVx + 1) * vs;
+      if (minVz * vs < dirtyMinZ) dirtyMinZ = minVz * vs;
+      if ((maxVz + 1) * vs > dirtyMaxZ) dirtyMaxZ = (maxVz + 1) * vs;
+
+      if (cTail < minIslandVoxels) {
+        for (let k = 0; k < cTail; k++) {
+          const idx = compIndices[k];
+          const pal = BUILD_PALETTE[matArr[idx]] ?? [216, 214, 208, 0];
+          looseVoxels.push({
+            x: (vxArr[idx] + 0.5) * vs,
+            y: (vyArr[idx] + 0.5) * vs,
+            z: (vzArr[idx] + 0.5) * vs,
+            rgb: [pal[0], pal[1], pal[2]],
+          });
+        }
+      } else {
+        const dx = maxVx - minVx + 1;
+        const dy = maxVy - minVy + 1;
+        const dz = maxVz - minVz + 1;
+        const subData = new Uint8Array(dx * dy * dz);
+        for (let k = 0; k < cTail; k++) {
+          const idx = compIndices[k];
+          const lx = vxArr[idx] - minVx;
+          const ly = vyArr[idx] - minVy;
+          const lz = vzArr[idx] - minVz;
+          subData[(lx * dy + ly) * dz + lz] = matArr[idx];
+        }
+        islands.push({
+          dims: [dx, dy, dz],
+          localOrigin: [minVx, minVy, minVz],
+          data: subData,
+          solidCount: cTail,
+        });
+      }
+    }
+
+    if (removedCount > 0) {
+      this.flushDirtyMeshes(world);
+      this.onCountChange?.(this.totalSolidCount, this.persistedChunkCount > 0);
+      this.onRegionChanged?.({
+        minX: dirtyMinX - 1,
+        maxX: dirtyMaxX + 1,
+        minZ: dirtyMinZ - 1,
+        maxZ: dirtyMaxZ + 1,
+      });
+    }
+
+    return { islands, looseVoxels, removedCount };
   }
 
   public worldToVoxel(wx: number, wy: number, wz: number): [number, number, number] {

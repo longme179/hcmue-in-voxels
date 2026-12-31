@@ -223,7 +223,7 @@ export class SandboxApp {
     this.voxelWorld.initRenderer(this.renderer);
     this.initialized = true;
 
-    void this.atmosphere.loadEnvironmentHDR(ASSET_MANIFEST.assets.skyHdr);
+    this.atmosphere.registerEnvironmentHDR(ASSET_MANIFEST.assets.skyHdr);
 
     const bundle = await preload;
     this.voxelWorld.finishInitFromPreload(bundle, onProgress);
@@ -317,6 +317,7 @@ export class SandboxApp {
     this.initialized = false;
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.handleResize);
+    this.voxelWorld.disposeWorkers();
     this.atmosphere.dispose();
     void this.renderer.dispose();
   }

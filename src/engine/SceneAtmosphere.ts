@@ -154,6 +154,9 @@ const ROCK_SOIL = 2;
 const ROCK_BASALT = 3;
 const ROCK_DEEP = 4;
 
+const BLOOM_THRESHOLD = 1.04;
+const SUN_DISC_BLOOM_INTENSITY = BLOOM_THRESHOLD * 1.78;
+
 export class SceneAtmosphere {
   public readonly scene: THREE.Scene;
   public readonly renderer: WebGPURenderer;
@@ -189,6 +192,9 @@ export class SceneAtmosphere {
   private envTexture: THREE.Texture | null = null;
   private envRenderTarget: THREE.RenderTarget | null = null;
   private pmrem: PMREMGenerator | null = null;
+  private pendingHdrUrl: string | null = null;
+  private hdrLoading = false;
+  private baseHemiIntensity = 0.44;
 
   private postCamera: THREE.PerspectiveCamera | null = null;
   private renderPipeline: RenderPipeline | null = null;
@@ -242,17 +248,14 @@ export class SceneAtmosphere {
       const lowerCol = mix(this.uMidColor, this.uBottomColor, lowerT);
       const gradCol = select(h.greaterThanEqual(0.0), upperCol, lowerCol);
 
-      // Atmospheric horizon glow band
       const horizonGlow = exp(abs(h).mul(-8.0)).mul(0.22);
       const withHorizon = gradCol.add(this.uMidColor.mul(horizonGlow));
 
-      // HDR sun disc (* 1.85 for subtle bloom) + warm solar halo
       const sunAmt = max(dot(dir, normalize(this.uSunDir)), 0.0001);
-      const sunDisc = pow(sunAmt, 200.0).mul(1.85);
+      const sunDisc = pow(sunAmt, 200.0).mul(SUN_DISC_BLOOM_INTENSITY);
       const sunHalo = pow(sunAmt, 14.0).mul(0.26);
       const withSun = withHorizon.add(this.uSunColor.mul(sunDisc.add(sunHalo)));
 
-      // Crisp procedural starfield
       const cell = floor(dir.mul(240.0));
       const p = fract(cell.mul(0.1031));
       const pDot = dot(p, vec3(p.y, p.z, p.x).add(33.33));
@@ -277,7 +280,6 @@ export class SceneAtmosphere {
     this.skyMesh.frustumCulled = false;
     this.scene.add(this.skyMesh);
 
-    // Golden-hour key directional light with on-demand soft PCF shadows
     this.sunLight = new THREE.DirectionalLight(0xff954d, 2.1);
     this.sunLight.position.set(-300, 120, -230);
     this.sunLight.castShadow = true;
@@ -299,7 +301,6 @@ export class SceneAtmosphere {
     this.hemiLight = new THREE.HemisphereLight(0xf49d7a, 0x36263d, 0.58);
     this.scene.add(this.hemiLight);
 
-    // Warm dramatic back-rim directional light matching trailer rig
     this.backRimLight = new THREE.DirectionalLight(0xff7828, 0.85);
     this.backRimLight.position.set(260, 145, -310);
     this.scene.add(this.backRimLight);
@@ -308,7 +309,6 @@ export class SceneAtmosphere {
     this.underRimLight.position.set(-180, -230, -160);
     this.scene.add(this.underRimLight);
 
-    // Overhead Incursion portal point light driven by ToolManager
     this.portalLight = new THREE.PointLight(0xff6b1a, 0, 860, 1.25);
     this.portalLight.position.set(0, 392, 0);
     this.scene.add(this.portalLight);
@@ -413,7 +413,7 @@ export class SceneAtmosphere {
       litColor = vec4(scenePassColor.rgb.mul(aoFactor), scenePassColor.a);
     }
 
-    const bloomPass = bloom(litColor, this.uBloomStrength, 0.55, 1.04);
+    const bloomPass = bloom(litColor, this.uBloomStrength, 0.55, BLOOM_THRESHOLD);
     bloomPass.setResolutionScale(0.5);
     this.bloomPass = bloomPass;
 
@@ -427,7 +427,16 @@ export class SceneAtmosphere {
     this.renderPipeline = pipeline;
   }
 
+  public registerEnvironmentHDR(url: string): void {
+    this.pendingHdrUrl = url;
+    if (this.currentQuality !== 'low' && !this.envTexture && !this.hdrLoading) {
+      void this.loadEnvironmentHDR(url);
+    }
+  }
+
   public async loadEnvironmentHDR(url: string): Promise<void> {
+    if (this.envTexture || this.hdrLoading) return;
+    this.hdrLoading = true;
     if (!this.renderer.initialized) {
       await this.renderer.init();
     }
@@ -440,6 +449,7 @@ export class SceneAtmosphere {
       loader.load(
         url,
         (tex) => {
+          this.hdrLoading = false;
           if (!this.pmrem) {
             tex.dispose();
             resolve();
@@ -457,7 +467,10 @@ export class SceneAtmosphere {
           resolve();
         },
         undefined,
-        () => resolve()
+        () => {
+          this.hdrLoading = false;
+          resolve();
+        }
       );
     });
   }
@@ -729,7 +742,7 @@ export class SceneAtmosphere {
       this.baseSunIntensity = 2.1;
       this.hemiLight.color.setHex(0xb8e0ff);
       this.hemiLight.groundColor.setHex(0x695544);
-      this.hemiLight.intensity = 0.56;
+      this.baseHemiIntensity = 0.56;
       this.baseBackRimColor.setHex(0xffe2be);
       this.baseBackRimIntensity = 0.36;
       this.underRimLight.color.setHex(0x7fb4e8);
@@ -755,7 +768,7 @@ export class SceneAtmosphere {
       this.baseSunIntensity = 2.45;
       this.hemiLight.color.setHex(0xe88b68);
       this.hemiLight.groundColor.setHex(0x261a2e);
-      this.hemiLight.intensity = 0.44;
+      this.baseHemiIntensity = 0.44;
       this.baseBackRimColor.setHex(0xff7220);
       this.baseBackRimIntensity = 1.05;
       this.underRimLight.color.setHex(0xb85560);
@@ -781,7 +794,7 @@ export class SceneAtmosphere {
       this.baseSunIntensity = 0.32;
       this.hemiLight.color.setHex(0x1b305c);
       this.hemiLight.groundColor.setHex(0x0d0b17);
-      this.hemiLight.intensity = 0.28;
+      this.baseHemiIntensity = 0.28;
       this.baseBackRimColor.setHex(0x4c78c8);
       this.baseBackRimIntensity = 0.42;
       this.underRimLight.color.setHex(0x284b8a);
@@ -835,6 +848,8 @@ export class SceneAtmosphere {
   private applyEnvIntensity(): void {
     this.scene.environmentIntensity =
       this.currentLighting === 'day' ? 0.38 : this.currentLighting === 'sunset' ? 0.28 : 0.12;
+    const bounceLift = this.envTexture ? 0 : this.currentLighting === 'night' ? 0.06 : 0.12;
+    this.hemiLight.intensity = this.baseHemiIntensity + bounceLift;
   }
 
   public setQuality(preset: QualityPreset): void {
@@ -854,6 +869,10 @@ export class SceneAtmosphere {
       this.renderer.shadowMap.enabled = false;
       this.sunLight.castShadow = false;
     }
+    if (preset !== 'low' && this.pendingHdrUrl && !this.envTexture && !this.hdrLoading) {
+      void this.loadEnvironmentHDR(this.pendingHdrUrl);
+    }
+    this.applyEnvIntensity();
     if (this.postCamera) {
       this.rebuildPostProcessing();
     }
