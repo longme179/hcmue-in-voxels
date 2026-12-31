@@ -1,6 +1,15 @@
 import * as THREE from 'three';
 import type { CameraRig } from '../engine/CameraRig';
-import type { ProjectileKind, ToolId } from '../types';
+import type { NpcSystem } from '../npc/NpcSystem';
+import {
+  BUILD_MATERIALS,
+  type BuildBrushSize,
+  type BuildMaterialId,
+  type BuildMode,
+  type NpcSpawnBatch,
+  type ProjectileKind,
+  type ToolId,
+} from '../types';
 import type { VoxelWorld } from '../voxel/VoxelWorld';
 import {
   createHollowPurpleVisual,
@@ -58,6 +67,8 @@ export interface ToolStateCallbacks {
   onIncursionStateChange?: (state: IncursionState) => void;
   onIncursionIntensity?: (intensity: number) => void;
   onPortalLightIntensity?: (intensity: number) => void;
+  onPlacedBlockCountChange?: (count: number, hasSaved: boolean) => void;
+  onNpcCountChange?: (count: number) => void;
 }
 
 const PIERCE_SAMPLE_DEPTHS_M = [0, 5.5, 11.5, 17.5, 23.5];
@@ -82,11 +93,16 @@ export class ToolManager {
   private domElement: HTMLElement;
   private cameraRig: CameraRig;
   private voxelWorld: VoxelWorld;
+  private npcSystem: NpcSystem;
   private callbacks: ToolStateCallbacks;
 
   private activeTool: ToolId = 'hand';
   private projectileKind: ProjectileKind = 'breacher';
   private purpleMaxMode = false;
+  private buildMode: BuildMode = 'place';
+  private buildBrushSize: BuildBrushSize = 2;
+  private buildMaterial: BuildMaterialId = 1;
+  private npcSpawnBatch: NpcSpawnBatch = 5;
 
   private raycaster = new THREE.Raycaster();
   private pointerNDC = new THREE.Vector2();
@@ -108,6 +124,9 @@ export class ToolManager {
   private showerCooldown = 0;
 
   private reticle: THREE.Mesh;
+  private buildGhostGroup: THREE.Group;
+  private buildGhostFillMat: THREE.MeshBasicMaterial;
+  private buildGhostLineMat: THREE.LineBasicMaterial;
   private reticleDirty = false;
   private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
@@ -116,12 +135,14 @@ export class ToolManager {
     domElement: HTMLElement,
     cameraRig: CameraRig,
     voxelWorld: VoxelWorld,
+    npcSystem: NpcSystem,
     callbacks: ToolStateCallbacks = {}
   ) {
     this.scene = scene;
     this.domElement = domElement;
     this.cameraRig = cameraRig;
     this.voxelWorld = voxelWorld;
+    this.npcSystem = npcSystem;
     this.callbacks = callbacks;
 
     const retGeo = new THREE.RingGeometry(1.8, 2.5, 24);
@@ -138,6 +159,21 @@ export class ToolManager {
     );
     this.reticle.visible = false;
     this.scene.add(this.reticle);
+
+    this.buildGhostGroup = new THREE.Group();
+    const unitBox = new THREE.BoxGeometry(1, 1, 1);
+    this.buildGhostFillMat = new THREE.MeshBasicMaterial({
+      color: 0xd8d6d0,
+      transparent: true,
+      opacity: 0.36,
+      depthWrite: false,
+    });
+    const ghostFill = new THREE.Mesh(unitBox, this.buildGhostFillMat);
+    this.buildGhostLineMat = new THREE.LineBasicMaterial({ color: 0xfef08a });
+    const ghostEdges = new THREE.LineSegments(new THREE.EdgesGeometry(unitBox), this.buildGhostLineMat);
+    this.buildGhostGroup.add(ghostFill, ghostEdges);
+    this.buildGhostGroup.visible = false;
+    this.scene.add(this.buildGhostGroup);
 
     this.laserMesh = createOrbitalLaserVisual();
     this.laserMesh.visible = false;
@@ -212,6 +248,10 @@ export class ToolManager {
         this.fireHollowPurpleAtCursor();
       } else if (this.activeTool === 'incursion') {
         this.triggerIncursionAtCursor();
+      } else if (this.activeTool === 'build') {
+        this.applyBuildAtCursor(e.altKey);
+      } else if (this.activeTool === 'npc') {
+        this.spawnNpcsAtCursor();
       }
     });
   }
@@ -248,13 +288,39 @@ export class ToolManager {
   private updateReticle(): void {
     if (this.activeTool === 'hand') {
       this.reticle.visible = false;
+      this.buildGhostGroup.visible = false;
       return;
     }
     const hit = this.raycastSurface();
     if (!hit) {
       this.reticle.visible = false;
+      this.buildGhostGroup.visible = false;
       return;
     }
+    if (this.activeTool === 'build') {
+      this.reticle.visible = false;
+      const isErase = this.buildMode === 'erase';
+      const box = this.voxelWorld.sparseGrid.computePreviewBox(
+        hit.point,
+        hit.normal,
+        this.buildBrushSize,
+        isErase
+      );
+      this.buildGhostGroup.visible = true;
+      this.buildGhostGroup.position.copy(box.center);
+      this.buildGhostGroup.scale.setScalar(box.size + 0.03);
+      if (isErase) {
+        this.buildGhostFillMat.color.setHex(0xef4444);
+        this.buildGhostLineMat.color.setHex(0xfca5a5);
+      } else {
+        const matDef = BUILD_MATERIALS.find((m) => m.id === this.buildMaterial);
+        this.buildGhostFillMat.color.set(matDef?.hex ?? '#d8d6d0');
+        this.buildGhostLineMat.color.setHex(0xfef08a);
+      }
+      return;
+    }
+
+    this.buildGhostGroup.visible = false;
     this.reticle.visible = true;
     this.reticle.position.copy(hit.point).addScaledVector(hit.normal, 0.25);
     const mat = this.reticle.material as THREE.MeshBasicMaterial;
@@ -273,10 +339,30 @@ export class ToolManager {
     } else if (this.activeTool === 'incursion') {
       mat.color.setHex(0xf97316);
       this.reticle.scale.setScalar(5.5);
+    } else if (this.activeTool === 'npc') {
+      mat.color.setHex(0x10b981);
+      this.reticle.scale.setScalar(1.7);
     } else {
       mat.color.setHex(0x38bdf8);
       this.reticle.scale.setScalar(1.2);
     }
+  }
+
+  private applyBuildAtCursor(altErase: boolean): void {
+    const hit = this.raycastSurface();
+    if (!hit) return;
+    if (this.buildMode === 'erase' || altErase) {
+      this.voxelWorld.sparseGrid.eraseBrushAt(hit.point, hit.normal, this.buildBrushSize, this.voxelWorld.world);
+    } else {
+      this.voxelWorld.sparseGrid.placeBrushAt(hit.point, hit.normal, this.buildBrushSize, this.buildMaterial);
+    }
+    this.reticleDirty = true;
+  }
+
+  private spawnNpcsAtCursor(): void {
+    const hit = this.raycastSurface();
+    if (!hit) return;
+    this.npcSystem.spawnAt(hit.point, this.npcSpawnBatch);
   }
 
   private fireThrowable(): void {
@@ -832,7 +918,11 @@ export class ToolManager {
     this.activeTool = tool;
     if (tool === 'hand') {
       this.reticle.visible = false;
+      this.buildGhostGroup.visible = false;
+    } else if (tool !== 'build') {
+      this.buildGhostGroup.visible = false;
     }
+    this.reticleDirty = true;
     if (this.laserActive) {
       this.laserActive = false;
       this.laserMesh.visible = false;
@@ -850,6 +940,53 @@ export class ToolManager {
 
   public getProjectileKind(): ProjectileKind {
     return this.projectileKind;
+  }
+
+  public setBuildMode(mode: BuildMode): void {
+    this.buildMode = mode;
+    this.reticleDirty = true;
+  }
+
+  public getBuildMode(): BuildMode {
+    return this.buildMode;
+  }
+
+  public setBuildBrushSize(size: BuildBrushSize): void {
+    this.buildBrushSize = size;
+    this.reticleDirty = true;
+  }
+
+  public getBuildBrushSize(): BuildBrushSize {
+    return this.buildBrushSize;
+  }
+
+  public setBuildMaterial(mat: BuildMaterialId): void {
+    this.buildMaterial = mat;
+    this.reticleDirty = true;
+  }
+
+  public getBuildMaterial(): BuildMaterialId {
+    return this.buildMaterial;
+  }
+
+  public async clearUserBuilds(): Promise<void> {
+    await this.voxelWorld.sparseGrid.clearAllBuilds(this.voxelWorld.world);
+  }
+
+  public setNpcSpawnBatch(batch: NpcSpawnBatch): void {
+    this.npcSpawnBatch = batch;
+  }
+
+  public getNpcSpawnBatch(): NpcSpawnBatch {
+    return this.npcSpawnBatch;
+  }
+
+  public spawnNpcCrowd(count = 50): number {
+    return this.npcSystem.spawnCampusCrowd(count);
+  }
+
+  public clearNpcs(): void {
+    this.npcSystem.clearAll();
   }
 
   public reset(): void {

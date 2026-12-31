@@ -3,6 +3,7 @@ import { ClippingGroup, type WebGPURenderer } from 'three/webgpu';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { ASSET_MANIFEST, withCacheBust } from '../assetManifest';
 import type { LoadProgress } from '../types';
+import { SparseChunkGrid, type DirtyBoundsXZ } from './SparseChunkGrid';
 import { extractDisconnectedVoxelIslands, splitDynamicVoxelGrid } from './VoxelConnectivity';
 import { VoxelDebrisPool } from './VoxelDebrisPool';
 import { buildGreedyVoxelGeometry } from './VoxelGreedyMesher';
@@ -299,6 +300,13 @@ export class VoxelWorld {
   private readonly mirrorIntactGroup = new THREE.Group();
   public readonly dynamicBodiesRoot = new THREE.Group();
   public readonly debris: VoxelDebrisPool;
+  public readonly sparseGrid: SparseChunkGrid;
+
+  private onRegionChanged?: (bounds: DirtyBoundsXZ) => void;
+  private onBlastOccurred?: (center: THREE.Vector3, radius: number, blastSpeed: number) => void;
+  private onVortexOccurred?: (center: THREE.Vector3, radius: number, height: number, dt: number) => void;
+  private onWorldReset?: () => void;
+  private onZeroGravityChange?: (enabled: boolean) => void;
 
   private batchBuckets: (SpatialBatchBucket | null)[] = new Array(SPATIAL_BUCKET_COUNT).fill(null);
 
@@ -408,6 +416,27 @@ export class VoxelWorld {
       vertexColors: true,
       roughness: 0.85,
       metalness: 0.04,
+    });
+    this.sparseGrid = new SparseChunkGrid(this.sharedVoxelMat);
+    this.islandRoot.add(this.sparseGrid.root);
+  }
+
+  public setWorldEventHooks(hooks: {
+    onRegionChanged?: (bounds: DirtyBoundsXZ) => void;
+    onBlastOccurred?: (center: THREE.Vector3, radius: number, blastSpeed: number) => void;
+    onVortexOccurred?: (center: THREE.Vector3, radius: number, height: number, dt: number) => void;
+    onWorldReset?: () => void;
+    onZeroGravityChange?: (enabled: boolean) => void;
+    onPlacedBlockCountChange?: (count: number, hasSaved: boolean) => void;
+  }): void {
+    this.onRegionChanged = hooks.onRegionChanged;
+    this.onBlastOccurred = hooks.onBlastOccurred;
+    this.onVortexOccurred = hooks.onVortexOccurred;
+    this.onWorldReset = hooks.onWorldReset;
+    this.onZeroGravityChange = hooks.onZeroGravityChange;
+    this.sparseGrid.setCallbacks({
+      onCountChange: hooks.onPlacedBlockCountChange,
+      onRegionChanged: hooks.onRegionChanged,
     });
   }
 
@@ -903,6 +932,7 @@ export class VoxelWorld {
     this.zeroGravityActive = enabled;
     this.world.gravity = enabled ? { x: 0, y: 0, z: 0 } : { x: 0, y: -23.5, z: 0 };
     this.debris.setZeroGravityMode(enabled);
+    this.onZeroGravityChange?.(enabled);
     if (enabled) {
       for (const dyn of this.dynamicBodies.values()) {
         if (dyn.removed) continue;
@@ -2126,6 +2156,16 @@ export class VoxelWorld {
     maxZ: number,
     tDeadline = 0
   ): boolean {
+    this.sparseGrid.ensureCollidersInAABB(
+      minX,
+      minY,
+      minZ,
+      maxX,
+      maxY,
+      maxZ,
+      this.world,
+      this.islandBody
+    );
     if (!this.ensureCollidersInGridAABB(this.spatialCells, minX, minY, minZ, maxX, maxY, maxZ, tDeadline)) {
       return false;
     }
@@ -2611,6 +2651,26 @@ export class VoxelWorld {
     };
 
     carveStaticSet(this.spatialCells, worldCenter, false);
+    const carvedSparse = this.sparseGrid.carveSphere(
+      worldCenter,
+      radius,
+      blastSpeed,
+      this.debris,
+      Math.max(0, maxDebris - debrisSpawned),
+      this.world
+    );
+    totalCarved += carvedSparse;
+
+    if (totalCarved > 0) {
+      this.onRegionChanged?.({
+        minX: worldCenter.x - rPad,
+        maxX: worldCenter.x + rPad,
+        minZ: worldCenter.z - rPad,
+        maxZ: worldCenter.z + rPad,
+      });
+    }
+    this.onBlastOccurred?.(worldCenter, radius, blastSpeed);
+
     if (this.mirrorActive) {
       const mirrorCenter = this.worldToMirrorLocal(worldCenter.x, worldCenter.y, worldCenter.z, this.tmpMirrorCenter);
       carveStaticSet(this.mirrorSpatialCells, mirrorCenter, true);
@@ -2950,6 +3010,7 @@ export class VoxelWorld {
   }
 
   public isSolidStaticAt = (wx: number, wy: number, wz: number): boolean => {
+    if (this.sparseGrid.isSolidAt(wx, wy, wz)) return true;
     if (this.isSolidInGridAt(this.spatialCells, wx, wy, wz)) return true;
     if (this.mirrorActive && (!this.mirrorClipActive || wy <= this.mirrorClipY)) {
       this.worldToMirrorLocal(wx, wy, wz, this.tmpLocal);
@@ -2957,6 +3018,38 @@ export class VoxelWorld {
     }
     return false;
   };
+
+  public collectWalkableTopsAt(wx: number, wz: number, out: number[]): void {
+    out.length = 0;
+    if (this.spatialCells.length > 0) {
+      const gx = Math.floor((wx - this.gridMinX) * (1 / SPATIAL_CELL_SIZE));
+      const gz = Math.floor((wz - this.gridMinZ) * (1 / SPATIAL_CELL_SIZE));
+      if (gx >= 0 && gx < this.gridW && gz >= 0 && gz < this.gridH) {
+        const cell = this.spatialCells[gz * this.gridW + gx];
+        for (let i = 0; i < cell.length; i++) {
+          const obj = cell[i];
+          if (obj.solidCount <= 0) continue;
+          if (wx < obj.minX || wx >= obj.maxX || wz < obj.minZ || wz >= obj.maxZ) continue;
+          const vx = ((wx - obj.minX) * obj.invVoxelSize) | 0;
+          const vz = ((wz - obj.minZ) * obj.invVoxelSize) | 0;
+          if (vx < 0 || vx >= obj.sx || vz < 0 || vz >= obj.sz) continue;
+
+          const data = obj.data;
+          const sy = obj.sy;
+          const sz = obj.sz;
+          const vs = obj.voxelSize;
+          const base = vx * sy * sz + vz;
+          for (let y = 0; y < sy; y++) {
+            if (data[base + y * sz] === 0) continue;
+            if (y + 1 >= sy || data[base + (y + 1) * sz] === 0) {
+              out.push(obj.minY + (y + 1) * vs);
+            }
+          }
+        }
+      }
+    }
+    this.sparseGrid.collectWalkableTopsAt(wx, wz, out);
+  }
 
   private testPointSolidInGrid(cells: StaticVoxelObject[][], lx: number, ly: number, lz: number, probeRadius: number): boolean {
     let found = false;
@@ -2996,6 +3089,7 @@ export class VoxelWorld {
   }
 
   public testPointSolidVoxel(worldPt: THREE.Vector3, probeRadius = 0.8): boolean {
+    if (this.sparseGrid.testPointSolid(worldPt.x, worldPt.y, worldPt.z, probeRadius)) return true;
     if (this.testPointSolidInGrid(this.spatialCells, worldPt.x, worldPt.y, worldPt.z, probeRadius)) return true;
     if (this.mirrorActive && (!this.mirrorClipActive || worldPt.y - probeRadius <= this.mirrorClipY)) {
       this.worldToMirrorLocal(worldPt.x, worldPt.y, worldPt.z, this.tmpLocal);
@@ -3208,6 +3302,7 @@ export class VoxelWorld {
     let bestT = maxDist;
     let bestNx = 0, bestNy = 1, bestNz = 0;
     let bestObj: StaticVoxelObject | undefined;
+    let hitSparse = false;
 
     const mainHit = this.raycastGridDDA(this.spatialCells, ox, oy, oz, dx, dy, dz, -200, 220, 0, bestT);
     if (mainHit) {
@@ -3216,6 +3311,16 @@ export class VoxelWorld {
       bestNy = mainHit.ny;
       bestNz = mainHit.nz;
       bestObj = mainHit.obj;
+    }
+
+    const sparseHit = this.sparseGrid.raycast(ox, oy, oz, dx, dy, dz, bestT);
+    if (sparseHit && sparseHit.t < bestT) {
+      bestT = sparseHit.t;
+      bestNx = sparseHit.nx;
+      bestNy = sparseHit.ny;
+      bestNz = sparseHit.nz;
+      bestObj = undefined;
+      hitSparse = true;
     }
 
     if (this.mirrorActive) {
@@ -3266,7 +3371,7 @@ export class VoxelWorld {
       }
     }
 
-    if (bestObj) {
+    if (bestObj || hitSparse) {
       return {
         point: new THREE.Vector3(ox + dx * bestT, oy + dy * bestT, oz + dz * bestT),
         normal: new THREE.Vector3(bestNx, bestNy, bestNz),
@@ -3287,6 +3392,7 @@ export class VoxelWorld {
     dt: number
   ): void {
     this.debris.vortexVoxels(center.x, center.y, center.z, radius * 1.15, height, dt);
+    this.onVortexOccurred?.(center, radius, height, dt);
 
     if (Math.random() < dt * 8.5) {
       const ang = Math.random() * Math.PI * 2;
@@ -3548,6 +3654,9 @@ export class VoxelWorld {
     this.simTime += subDt;
 
     let sceneMutated = this.processPendingUpdates(subDt, FRAME_WORK_BUDGET_MS);
+    if (this.sparseGrid.flushDirtyMeshes(this.world)) {
+      sceneMutated = true;
+    }
     if (this.mirrorPoseDirty) {
       this.mirrorPoseDirty = false;
       sceneMutated = true;
@@ -3729,5 +3838,8 @@ export class VoxelWorld {
       bucket.dirtyMin = bucket.indexArray.length;
       bucket.dirtyMax = 0;
     }
+
+    void this.sparseGrid.loadFromStorage(this.world);
+    this.onWorldReset?.();
   }
 }

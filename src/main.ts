@@ -36,6 +36,8 @@ async function bootstrap(): Promise<void> {
       {
         onActiveTornadoCountChange: (count) => hud?.setTornadoCount(count),
         onIncursionStateChange: (state) => hud?.setIncursionState(state),
+        onPlacedBlockCountChange: (count, hasSaved) => hud?.setPlacedBlockCount(count, hasSaved),
+        onNpcCountChange: (count) => hud?.setNpcCount(count),
       },
       backendChoice
     );

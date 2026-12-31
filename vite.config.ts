@@ -176,6 +176,10 @@ const assetManifest = computeAssetManifest(rootDir);
 
 export default defineConfig({
   base: './',
+  esbuild: {
+    jsx: 'automatic',
+    jsxImportSource: 'preact',
+  },
   define: {
     __HCMUE_ASSET_MANIFEST__: JSON.stringify(assetManifest),
   },

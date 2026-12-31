@@ -197,7 +197,7 @@ export class SceneAtmosphere {
   private bloomPass: ReturnType<typeof bloom> | null = null;
 
   private currentLighting: LightingMode = 'sunset';
-  private currentQuality: QualityPreset = 'medium';
+  private currentQuality: QualityPreset = 'low';
   private elapsed = 0;
 
   private baseTopColor = new THREE.Color(0x0d1030);
@@ -345,7 +345,7 @@ export class SceneAtmosphere {
     this.createVoxelCloudsBelowIsland();
     this.createFloatingVoxelRocks();
     this.setLighting('sunset');
-    this.setQuality('medium');
+    this.setQuality('low');
   }
 
   public isWebGPU(): boolean {

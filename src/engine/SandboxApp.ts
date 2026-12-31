@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { WebGPURenderer } from 'three/webgpu';
 import { ASSET_MANIFEST } from '../assetManifest';
+import { NpcSystem } from '../npc/NpcSystem';
+import { WalkGrid } from '../npc/WalkGrid';
 import { CameraRig } from './CameraRig';
 import { SceneAtmosphere } from './SceneAtmosphere';
 import { ToolManager, type ToolStateCallbacks } from '../tools/ToolManager';
@@ -144,6 +146,8 @@ export class SandboxApp {
   public readonly cameraRig: CameraRig;
   public readonly atmosphere: SceneAtmosphere;
   public readonly voxelWorld: VoxelWorld;
+  public readonly walkGrid: WalkGrid;
+  public readonly npcSystem: NpcSystem;
   public readonly tools: ToolManager;
 
   private timeScale: TimeScale = 1;
@@ -164,18 +168,36 @@ export class SandboxApp {
       forceWebGL: backendChoice.forceWebGL,
     });
     this.renderer.setSize(window.innerWidth, window.innerHeight);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+    this.renderer.setPixelRatio(1);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.AgXToneMapping;
     this.renderer.toneMappingExposure = 1.0;
-    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.enabled = false;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     this.scene = new THREE.Scene();
     this.cameraRig = new CameraRig(canvas);
     this.atmosphere = new SceneAtmosphere(this.scene, this.renderer);
     this.voxelWorld = new VoxelWorld(this.scene);
-    this.tools = new ToolManager(this.scene, canvas, this.cameraRig, this.voxelWorld, {
+    this.walkGrid = new WalkGrid(this.voxelWorld);
+    this.npcSystem = new NpcSystem(
+      this.voxelWorld.islandRoot,
+      this.walkGrid,
+      this.voxelWorld.isSolidStaticAt,
+      toolCallbacks.onNpcCountChange
+    );
+    this.voxelWorld.setWorldEventHooks({
+      onRegionChanged: (bounds) => this.walkGrid.markRegionDirty(bounds),
+      onBlastOccurred: (center, radius, speed) => this.npcSystem.notifyBlast(center, radius, speed),
+      onVortexOccurred: (center, radius, height, dt) => this.npcSystem.applyVortex(center, radius, height, dt),
+      onZeroGravityChange: (enabled) => this.npcSystem.setZeroGravity(enabled),
+      onWorldReset: () => {
+        this.walkGrid.invalidateAll();
+        this.npcSystem.clearAll();
+      },
+      onPlacedBlockCountChange: toolCallbacks.onPlacedBlockCountChange,
+    });
+    this.tools = new ToolManager(this.scene, canvas, this.cameraRig, this.voxelWorld, this.npcSystem, {
       ...toolCallbacks,
       onIncursionIntensity: (amount) => {
         this.atmosphere.setIncursionIntensity(amount);
@@ -205,6 +227,7 @@ export class SandboxApp {
 
     const bundle = await preload;
     this.voxelWorld.finishInitFromPreload(bundle, onProgress);
+    await this.voxelWorld.sparseGrid.loadFromStorage(this.voxelWorld.world);
 
     this.atmosphere.markShadowsDirty();
     this.lastTime = performance.now();
@@ -236,6 +259,9 @@ export class SandboxApp {
     let sceneMutated = false;
     if (simDt > 0) {
       sceneMutated = this.voxelWorld.step(simDt);
+      if (this.npcSystem.update(simDt)) {
+        sceneMutated = true;
+      }
     }
 
     if (this.shadowRefreshCooldown > 0) {
