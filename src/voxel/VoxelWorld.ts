@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { ClippingGroup, type WebGPURenderer } from 'three/webgpu';
 import RAPIER from '@dimforge/rapier3d-compat';
+import { ASSET_MANIFEST, withCacheBust } from '../assetManifest';
 import type { LoadProgress } from '../types';
 import { extractDisconnectedVoxelIslands, splitDynamicVoxelGrid } from './VoxelConnectivity';
 import { VoxelDebrisPool } from './VoxelDebrisPool';
@@ -414,26 +415,86 @@ export class VoxelWorld {
     this.debris.initRenderer(renderer);
   }
 
-  public static async startBackgroundPreload(
-    onProgress?: (p: LoadProgress) => void
-  ): Promise<VoxelPreloadBundle> {
-    onProgress?.({ fraction: 0.08, status: 'Loading voxel world...', detail: '' });
+  private static validateVoxelPayload(
+    manifest: VoxelManifest,
+    binBytes: Uint8Array
+  ): string | null {
+    if (!Array.isArray(manifest.shapes) || manifest.shapes.length === 0) {
+      return 'missing shapes in manifest';
+    }
+    if (!Array.isArray(manifest.palette) || manifest.palette.length === 0) {
+      return 'missing palette in manifest';
+    }
+    if (ASSET_MANIFEST.appVersion !== 'dev') {
+      if (ASSET_MANIFEST.shapeCount > 0 && manifest.shapes.length !== ASSET_MANIFEST.shapeCount) {
+        return `shape count ${manifest.shapes.length} !== expected ${ASSET_MANIFEST.shapeCount}`;
+      }
+      if (
+        ASSET_MANIFEST.totalSolidVoxels > 0 &&
+        manifest.totalSolidVoxels !== ASSET_MANIFEST.totalSolidVoxels
+      ) {
+        return `voxel count ${manifest.totalSolidVoxels} !== expected ${ASSET_MANIFEST.totalSolidVoxels}`;
+      }
+    }
+    for (let i = 0; i < manifest.shapes.length; i++) {
+      const sp = manifest.shapes[i];
+      if (
+        sp.byteOffset < 0 ||
+        sp.byteLength < 0 ||
+        sp.byteOffset + sp.byteLength > binBytes.byteLength
+      ) {
+        return `shape ${sp.id} byte range exceeds bin size ${binBytes.byteLength}`;
+      }
+    }
+    return null;
+  }
 
-    const rapierReady = RAPIER.init();
+  private static async fetchVoxelAssets(
+    cacheBustNonce?: string
+  ): Promise<{ manifest: VoxelManifest; binBytes: Uint8Array }> {
+    const manifestUrl = cacheBustNonce
+      ? withCacheBust(ASSET_MANIFEST.assets.voxelManifest, cacheBustNonce)
+      : ASSET_MANIFEST.assets.voxelManifest;
+    const binUrl = cacheBustNonce
+      ? withCacheBust(ASSET_MANIFEST.assets.voxelBin, cacheBustNonce)
+      : ASSET_MANIFEST.assets.voxelBin;
+    const init: RequestInit | undefined = cacheBustNonce ? { cache: 'reload' } : undefined;
+
     const [manifestResp, binResp] = await Promise.all([
-      fetch('./assets/voxel_manifest.json'),
-      fetch('./assets/hcmue_voxels.bin'),
+      fetch(manifestUrl, init),
+      fetch(binUrl, init),
     ]);
 
     if (!manifestResp.ok || !binResp.ok) {
-      throw new Error('Failed to load voxel_manifest.json or hcmue_voxels.bin');
+      throw new Error(
+        `Failed to load voxel assets (${manifestResp.status}/${binResp.status})`
+      );
     }
 
     const [manifest, binBuf] = await Promise.all([
       manifestResp.json() as Promise<VoxelManifest>,
       binResp.arrayBuffer(),
     ]);
-    const binBytes = new Uint8Array(binBuf);
+    return { manifest, binBytes: new Uint8Array(binBuf) };
+  }
+
+  public static async startBackgroundPreload(
+    onProgress?: (p: LoadProgress) => void
+  ): Promise<VoxelPreloadBundle> {
+    onProgress?.({ fraction: 0.08, status: 'Loading voxel world...', detail: '' });
+
+    const rapierReady = RAPIER.init();
+    let loaded = await VoxelWorld.fetchVoxelAssets();
+    let validationErr = VoxelWorld.validateVoxelPayload(loaded.manifest, loaded.binBytes);
+    if (validationErr) {
+      console.warn('[VoxelWorld] Asset mismatch detected, retrying fresh fetch:', validationErr);
+      loaded = await VoxelWorld.fetchVoxelAssets(String(Date.now()));
+      validationErr = VoxelWorld.validateVoxelPayload(loaded.manifest, loaded.binBytes);
+      if (validationErr) {
+        throw new Error(`Voxel asset verification failed: ${validationErr}`);
+      }
+    }
+    const { manifest, binBytes } = loaded;
 
     onProgress?.({ fraction: 0.28, status: 'Meshing voxels...', detail: '' });
 
@@ -553,7 +614,7 @@ export class VoxelWorld {
   ): Promise<void> {
     const [bundle] = await Promise.all([
       VoxelWorld.startBackgroundPreload(onProgress),
-      loadHDR('./assets/saigon_sky.hdr'),
+      loadHDR(ASSET_MANIFEST.assets.skyHdr),
     ]);
     this.finishInitFromPreload(bundle, onProgress);
   }

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { WebGPURenderer } from 'three/webgpu';
+import { ASSET_MANIFEST } from '../assetManifest';
 import { CameraRig } from './CameraRig';
 import { SceneAtmosphere } from './SceneAtmosphere';
 import { ToolManager, type ToolStateCallbacks } from '../tools/ToolManager';
@@ -200,7 +201,7 @@ export class SandboxApp {
     this.voxelWorld.initRenderer(this.renderer);
     this.initialized = true;
 
-    void this.atmosphere.loadEnvironmentHDR('./assets/saigon_sky.hdr');
+    void this.atmosphere.loadEnvironmentHDR(ASSET_MANIFEST.assets.skyHdr);
 
     const bundle = await preload;
     this.voxelWorld.finishInitFromPreload(bundle, onProgress);

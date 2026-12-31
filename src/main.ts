@@ -1,5 +1,7 @@
 import './ui/hud.css';
+import { ASSET_MANIFEST } from './assetManifest';
 import { SandboxApp, selectRendererBackend } from './engine/SandboxApp';
+import { ensureFreshVersionOnBoot, startUpdateWatcher } from './engine/versionCheck';
 import { SandboxHUD } from './ui/hud';
 import { VoxelWorld } from './voxel/VoxelWorld';
 import type { LoadProgress } from './types';
@@ -12,6 +14,8 @@ async function bootstrap(): Promise<void> {
   const fillEl = document.getElementById('loading-bar-fill') as HTMLElement;
   const pctEl = document.getElementById('loading-pct') as HTMLElement;
 
+  (window as unknown as Record<string, unknown>).__HCMUE_VERSION__ = ASSET_MANIFEST;
+
   const updateProgress = (p: LoadProgress): void => {
     const pct = Math.round(p.fraction * 100);
     fillEl.style.width = `${pct}%`;
@@ -20,6 +24,9 @@ async function bootstrap(): Promise<void> {
   };
 
   try {
+    const reloadingForUpdate = await ensureFreshVersionOnBoot();
+    if (reloadingForUpdate) return;
+
     const preloadPromise = VoxelWorld.startBackgroundPreload(updateProgress);
     const backendChoice = await selectRendererBackend();
 
@@ -39,6 +46,9 @@ async function bootstrap(): Promise<void> {
 
     hud = new SandboxHUD(hudRoot, app);
     overlay.classList.add('hidden');
+    startUpdateWatcher((serverVersion) => {
+      hud?.showUpdateAvailable(serverVersion);
+    });
   } catch (err) {
     console.error('Failed to initialize sandbox:', err);
     statusEl.textContent = 'LOAD ERROR';

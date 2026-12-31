@@ -91,6 +91,10 @@ body,
   color: #ffedd5;
 }
 
+.px-btn.hidden {
+  display: none;
+}
+
 .px-btn-icon-only {
   padding: 2px 4px;
   min-width: 32px;

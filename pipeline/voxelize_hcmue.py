@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import math
@@ -1587,11 +1588,13 @@ def main() -> None:
 
     bin_path = OUT_DIR / "hcmue_voxels.bin"
     bin_path.write_bytes(bin_buf)
+    bin_hash = hashlib.sha256(bin_buf).hexdigest()[:12]
 
     island_rx = (URBAN_X1 - URBAN_X0) * 0.5 + TERRAIN_COLLAR + 8.0
     island_ry = (URBAN_Y1 - URBAN_Y0) * 0.5 + TERRAIN_COLLAR + 8.0
     manifest = {
         "version": 3,
+        "binHash": bin_hash,
         "campusShift": [CAMPUS_CX, CAMPUS_CY],
         "islandRx": round(island_rx, 1),
         "islandRy": round(island_ry, 1),

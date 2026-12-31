@@ -12,6 +12,7 @@ export interface VoxelShapeSpec {
 
 export interface VoxelManifest {
   version: number;
+  binHash?: string;
   campusShift?: [number, number];
   islandRx: number;
   islandRy: number;
