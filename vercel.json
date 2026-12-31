@@ -79,7 +79,7 @@
       ]
     },
     {
-      "source": "/og_preview.jpg",
+      "source": "/og_preview.png",
       "headers": [
         {
           "key": "Cache-Control",

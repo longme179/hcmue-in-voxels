@@ -74,7 +74,7 @@ function computeAssetManifest(rootDir: string): BuildAssetManifest {
   const binHash = sha256File(binPath);
   const hdrHash = sha256File(hdrPath);
   const uiHash = sha256Directory(uiDir);
-  const ogPath = path.join(rootDir, 'public', 'og_preview.jpg');
+  const ogPath = path.join(rootDir, 'public', 'og_preview.png');
   const ogHash = fs.existsSync(ogPath) ? sha256File(ogPath) : 'none';
   const codeHash = sha256Tree([path.join(rootDir, 'index.html'), path.join(rootDir, 'src')]);
   const appVersion = createHash('sha256')
@@ -124,8 +124,8 @@ function hcmueAssetVersioningPlugin(rootDir: string, manifest: BuildAssetManifes
           .replace('./ui/icon_build.png', `./ui/icon_build.png?v=${manifest.uiHash}`)
           .replace('./ui/icon_shield.png', `./ui/icon_shield.png?v=${manifest.uiHash}`)
           .replaceAll(
-            'https://hcmue-in-voxels.vercel.app/og_preview.jpg',
-            `https://hcmue-in-voxels.vercel.app/og_preview.jpg?v=${manifest.ogHash}`
+            'https://hcmue-in-voxels.vercel.app/og_preview.png',
+            `https://hcmue-in-voxels.vercel.app/og_preview.png?v=${manifest.ogHash}`
           );
       },
     },
