@@ -21,6 +21,7 @@ export interface HudStore {
   lighting: Signal<LightingMode>;
   quality: Signal<QualityPreset>;
   settingsOpen: Signal<boolean>;
+  infoOpen: Signal<boolean>;
   projectileKind: Signal<ProjectileKind>;
   purpleMaxMode: Signal<boolean>;
   tornadoCount: Signal<number>;
@@ -49,6 +50,7 @@ export function createHudStore(
     lighting: signal<LightingMode>('sunset'),
     quality: signal<QualityPreset>(initialQuality),
     settingsOpen: signal<boolean>(false),
+    infoOpen: signal<boolean>(false),
     projectileKind: signal<ProjectileKind>('breacher'),
     purpleMaxMode: signal<boolean>(false),
     tornadoCount: signal<number>(0),

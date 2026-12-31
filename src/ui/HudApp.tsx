@@ -23,18 +23,24 @@ interface ToolDef {
   key: string;
   icon: string;
   label: string;
+  group: 'fx' | 'create';
 }
 
-const ACTION_TOOLS: readonly ToolDef[] = [
-  { id: 'throw', key: '1', icon: uiIconUrl('icon_throw.png'), label: 'Throw' },
-  { id: 'meteor', key: '2', icon: uiIconUrl('icon_meteor.png'), label: 'Meteor' },
-  { id: 'tornado', key: '3', icon: uiIconUrl('icon_tornado.png'), label: 'Tornado' },
-  { id: 'purple', key: '4', icon: uiIconUrl('icon_purple.png'), label: 'Purple' },
-  { id: 'laser', key: '5', icon: uiIconUrl('icon_laser.png'), label: 'Laser' },
-  { id: 'incursion', key: '6', icon: uiIconUrl('icon_incursion.png'), label: 'Incursion' },
-  { id: 'build', key: '7', icon: uiIconUrl('icon_build.png'), label: 'Build' },
-  { id: 'npc', key: '8', icon: uiIconUrl('icon_npc.png'), label: 'NPC' },
+const FX_TOOLS: readonly ToolDef[] = [
+  { id: 'throw', key: '1', icon: uiIconUrl('icon_throw.png'), label: 'Throw', group: 'fx' },
+  { id: 'meteor', key: '2', icon: uiIconUrl('icon_meteor.png'), label: 'Meteor', group: 'fx' },
+  { id: 'tornado', key: '3', icon: uiIconUrl('icon_tornado.png'), label: 'Tornado', group: 'fx' },
+  { id: 'purple', key: '4', icon: uiIconUrl('icon_purple.png'), label: 'Purple', group: 'fx' },
+  { id: 'laser', key: '5', icon: uiIconUrl('icon_laser.png'), label: 'Laser', group: 'fx' },
+  { id: 'incursion', key: '6', icon: uiIconUrl('icon_incursion.png'), label: 'Incursion', group: 'fx' },
 ];
+
+const CREATE_TOOLS: readonly ToolDef[] = [
+  { id: 'build', key: '7', icon: uiIconUrl('icon_build.png'), label: 'Build', group: 'create' },
+  { id: 'npc', key: '8', icon: uiIconUrl('icon_npc.png'), label: 'NPC', group: 'create' },
+];
+
+const ALL_ACTION_TOOLS: readonly ToolDef[] = [...FX_TOOLS, ...CREATE_TOOLS];
 
 const PROJECTILE_KINDS: readonly { id: ProjectileKind; icon: string; label: string }[] = [
   { id: 'breacher', icon: uiIconUrl('icon_breacher.png'), label: 'Breach' },
@@ -128,6 +134,12 @@ export function HudApp({ app, store }: HudAppProps) {
 
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+      if (e.code === 'Escape' && store.infoOpen.value) {
+        store.infoOpen.value = false;
+        return;
+      }
+      if (store.infoOpen.value) return;
+
       if (e.code === 'KeyH' || e.code === 'Escape') {
         selectTool('hand');
         return;
@@ -140,7 +152,7 @@ export function HudApp({ app, store }: HudAppProps) {
         selectTool('npc');
         return;
       }
-      const toolByKey = ACTION_TOOLS.find((t) => t.key === e.key);
+      const toolByKey = ALL_ACTION_TOOLS.find((t) => t.key === e.key);
       if (toolByKey) {
         selectTool(toolByKey.id);
         return;
@@ -168,6 +180,7 @@ export function HudApp({ app, store }: HudAppProps) {
   const lighting = store.lighting.value;
   const quality = store.quality.value;
   const settingsOpen = store.settingsOpen.value;
+  const infoOpen = store.infoOpen.value;
   const pendingUpdate = store.pendingUpdateVersion.value;
 
   const renderSubpanel = () => {
@@ -295,7 +308,7 @@ export function HudApp({ app, store }: HudAppProps) {
       return (
         <div class="px-panel sub-bar" id="tool-subpanel">
           <button
-            class={`px-btn ${mode === 'place' ? 'active' : ''}`}
+            class={`px-btn ${mode === 'place' ? 'mint' : ''}`}
             data-bmode="place"
             title="Place voxel blocks (LMB)"
             onClick={() => setBuildMode('place')}
@@ -303,7 +316,7 @@ export function HudApp({ app, store }: HudAppProps) {
             Place
           </button>
           <button
-            class={`px-btn ${mode === 'erase' ? 'active danger' : ''}`}
+            class={`px-btn ${mode === 'erase' ? 'danger' : ''}`}
             data-bmode="erase"
             title="Erase placed blocks (or Alt+Click)"
             onClick={() => setBuildMode('erase')}
@@ -314,7 +327,7 @@ export function HudApp({ app, store }: HudAppProps) {
           {BRUSH_SIZES.map((sz) => (
             <button
               key={sz}
-              class={`px-btn ${brush === sz ? 'active' : ''}`}
+              class={`px-btn ${brush === sz ? 'sky' : ''}`}
               data-brush={sz}
               title={`Brush ${sz}x${sz}x${sz}`}
               onClick={() => setBuildBrushSize(sz)}
@@ -360,9 +373,9 @@ export function HudApp({ app, store }: HudAppProps) {
           {NPC_BATCHES.map((b) => (
             <button
               key={b}
-              class={`px-btn ${batch === b ? 'active' : ''}`}
+              class={`px-btn ${batch === b ? 'sky' : ''}`}
               data-npcbatch={b}
-              title={`Click map to spawn ${b} NPC${b > 1 ? 's' : ''}`}
+              title={`Click map to spawn ${b} voxel mini-fig${b > 1 ? 's' : ''}`}
               onClick={() => setNpcSpawnBatch(b)}
             >
               x{b}
@@ -372,7 +385,7 @@ export function HudApp({ app, store }: HudAppProps) {
           <button
             class="px-btn warm"
             id="btn-spawn-crowd"
-            title="Spawn 50 students across HCMUE"
+            title="Spawn 50 voxel mini-figs across the island"
             onClick={() => app.tools.spawnNpcCrowd(50)}
           >
             Crowd +50
@@ -401,7 +414,7 @@ export function HudApp({ app, store }: HudAppProps) {
     <>
       <div class="px-panel hud-top-left">
         <button
-          class={`px-btn ${cameraMode === 'orbit' ? 'active' : ''}`}
+          class={`px-btn ${cameraMode === 'orbit' ? 'sky' : ''}`}
           data-cam="orbit"
           title="Orbit Camera"
           onClick={() => setCameraMode('orbit')}
@@ -410,7 +423,7 @@ export function HudApp({ app, store }: HudAppProps) {
           Orbit
         </button>
         <button
-          class={`px-btn ${cameraMode === 'drone' ? 'active' : ''}`}
+          class={`px-btn ${cameraMode === 'drone' ? 'sky' : ''}`}
           data-cam="drone"
           title="Free-Fly (WASD + RMB)"
           onClick={() => setCameraMode('drone')}
@@ -435,6 +448,19 @@ export function HudApp({ app, store }: HudAppProps) {
             </option>
           ))}
         </select>
+        <span class="px-sep" />
+        <button
+          class={`px-btn ${infoOpen ? 'sky' : ''}`}
+          id="btn-info"
+          title="Disclaimer & Project Info"
+          onClick={() => {
+            store.settingsOpen.value = false;
+            store.infoOpen.value = !store.infoOpen.value;
+          }}
+        >
+          <img class="px-icon px-icon-16" src={uiIconUrl('icon_info.png')} alt="Info" />
+          Info
+        </button>
       </div>
 
       <div class="px-panel hud-top-right">
@@ -498,11 +524,12 @@ export function HudApp({ app, store }: HudAppProps) {
         <span class="px-sep" />
         <button
           ref={settingsBtnRef}
-          class={`px-btn ${settingsOpen ? 'active' : ''}`}
+          class={`px-btn ${settingsOpen ? 'sky' : ''}`}
           id="btn-settings"
           title="Graphics Settings"
           onClick={(e) => {
             e.stopPropagation();
+            store.infoOpen.value = false;
             store.settingsOpen.value = !store.settingsOpen.value;
           }}
         >
@@ -540,7 +567,7 @@ export function HudApp({ app, store }: HudAppProps) {
           <button
             class={`px-btn gfx-card ${quality === 'low' ? 'active' : ''}`}
             data-quality="low"
-            title="Low — No Shadows"
+            title="Low — Fast & No Shadows"
             onClick={() => setQuality('low')}
           >
             <img class="px-icon px-icon-16" src={uiIconUrl('icon_gfx_low.png')} alt="Low" />
@@ -549,7 +576,7 @@ export function HudApp({ app, store }: HudAppProps) {
           <button
             class={`px-btn gfx-card ${quality === 'medium' ? 'active' : ''}`}
             data-quality="medium"
-            title="Medium — Balanced"
+            title="Medium — Balanced Shadows"
             onClick={() => setQuality('medium')}
           >
             <img class="px-icon px-icon-16" src={uiIconUrl('icon_gfx_med.png')} alt="Medium" />
@@ -558,7 +585,7 @@ export function HudApp({ app, store }: HudAppProps) {
           <button
             class={`px-btn gfx-card ${quality === 'high' ? 'active' : ''}`}
             data-quality="high"
-            title="High — Crisp Shadows"
+            title="High — Crisp Shadows & AO"
             onClick={() => setQuality('high')}
           >
             <img class="px-icon px-icon-16" src={uiIconUrl('icon_gfx_high.png')} alt="High" />
@@ -567,12 +594,73 @@ export function HudApp({ app, store }: HudAppProps) {
         </div>
       </div>
 
+      {infoOpen && (
+        <div
+          class="modal-backdrop"
+          id="disclaimer-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) store.infoOpen.value = false;
+          }}
+        >
+          <div class="px-modal info-modal-card" role="dialog" aria-modal="true" aria-label="Disclaimer and Info">
+            <div class="info-modal-header">
+              <div class="info-modal-title-wrap">
+                <img class="px-icon px-icon-16" src={uiIconUrl('icon_shield.png')} alt="Disclaimer" />
+                <span class="info-modal-title">DISCLAIMER &amp; INFO</span>
+              </div>
+              <button
+                class="px-btn danger"
+                id="btn-close-info"
+                onClick={() => {
+                  store.infoOpen.value = false;
+                }}
+              >
+                Close
+              </button>
+            </div>
+
+            <div class="px-inset info-section">
+              <div class="info-section-label">DISCLAIMER (VIETNAMESE)</div>
+              <p>
+                <strong>Tuyên bố miễn trừ trách nhiệm:</strong> <strong>HCMUE in Voxels</strong> là <strong>dự án cá nhân phi chính thức, phi thương mại</strong> do
+                tác giả độc lập thực hiện phục vụ học tập và trình diễn kỹ thuật đồ họa WebGL/WebGPU 3D.
+              </p>
+              <p>
+                Trang web <strong>không đại diện, không liên kết, không giả mạo và không được bảo trợ</strong> bởi
+                Trường Đại học Sư phạm TP.HCM (HCMUE) hay bất kỳ cơ quan, tổ chức nào. Mọi tương tác vật lý voxel chỉ
+                là mô phỏng hư cấu và không phản ánh ý kiến hay tác động thực tế nào.
+              </p>
+            </div>
+
+            <div class="px-inset info-section">
+              <div class="info-section-label">Unofficial Fan Project Notice (English)</div>
+              <p>
+                Non-commercial personal portfolio sandbox inspired by campus architecture. No ads, no monetization, no
+                user accounts, and no personal data collection. Custom blocks stay locally in your browser (IndexedDB).
+              </p>
+              <p>
+                Map footprint references inspired by OpenStreetMap contributors (ODbL). For inquiries, edits, or
+                takedown requests, contact the author directly via{' '}
+                <a
+                  href="https://github.com/longme179/hcmue-in-voxels/issues"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  GitHub (@longme179)
+                </a>
+                .
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div class="hud-bottom">
         {renderSubpanel()}
         <div class="hotbar-row">
           <div class="px-panel hotbar-hand">
             <button
-              class={`hotbar-slot ${activeTool === 'hand' ? 'active' : ''}`}
+              class={`hotbar-slot ${activeTool === 'hand' ? 'active-sky' : ''}`}
               data-tool="hand"
               title="Hand — Pan & Orbit (H)"
               onClick={() => selectTool('hand')}
@@ -583,10 +671,25 @@ export function HudApp({ app, store }: HudAppProps) {
             </button>
           </div>
           <div class="px-panel hotbar" id="tool-dock">
-            {ACTION_TOOLS.map((t) => (
+            {FX_TOOLS.map((t) => (
               <button
                 key={t.id}
                 class={`hotbar-slot ${activeTool === t.id ? 'active' : ''}`}
+                data-tool={t.id}
+                title={`${t.label} (${t.key})`}
+                onClick={() => selectTool(t.id)}
+              >
+                <span class="slot-key">{t.key}</span>
+                <img class="px-icon px-icon-20" src={t.icon} alt={t.label} />
+                <span class="slot-name">{t.label}</span>
+              </button>
+            ))}
+          </div>
+          <div class="px-panel hotbar hotbar-create" id="tool-dock-create">
+            {CREATE_TOOLS.map((t) => (
+              <button
+                key={t.id}
+                class={`hotbar-slot ${activeTool === t.id ? 'active-sky' : ''}`}
                 data-tool={t.id}
                 title={`${t.label} (${t.key})`}
                 onClick={() => selectTool(t.id)}

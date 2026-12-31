@@ -2,7 +2,10 @@
 
 # HCMUE in Voxels
 
-**A 7.84M-voxel floating island destruction sandbox of Ho Chi Minh City University of Education (280 An Dương Vương, District 5) — built for the browser with Three.js, TypeScript, and Rapier3D WASM.**
+**An unofficial, non-commercial 7.84M-voxel floating island physics sandbox inspired by Ho Chi Minh City University of Education (HCMUE) — built for the browser with Three.js, TypeScript, Preact, and Rapier3D WASM.**
+
+> [!NOTE]
+> **Unofficial Personal Project / Tuyên bố miễn trừ trách nhiệm:** This is an independent, non-commercial personal fan project built strictly for 3D WebGL/WebGPU graphics & physics exploration. It is **not affiliated with, endorsed by, or representing** Ho Chi Minh City University of Education (HCMUE / Trường ĐH Sư phạm TP.HCM) or any neighboring institution. All voxel physics interactions are purely fictional. For feedback or removal requests, please open an issue at [github.com/longme179/hcmue-in-voxels/issues](https://github.com/longme179/hcmue-in-voxels/issues).
 
 [![Play Live](https://img.shields.io/badge/PLAY_LIVE-hcmue--in--voxels.vercel.app-f97316?style=for-the-badge&logo=vercel&logoColor=white)](https://hcmue-in-voxels.vercel.app)
 [![WebGPU](https://img.shields.io/badge/WebGPU_+_WebGL2-Three.js_r188-6d28d9?style=for-the-badge&logo=threedotjs&logoColor=white)](https://threejs.org/)
@@ -115,4 +118,5 @@ npm run assets     # Re-bake 2x voxel island from vendor/HCMUE-in-3D in Blender
 ## Credits
 
 - 3D campus and District 5 source geometry converted from **[longme179/HCMUE-in-3D](https://github.com/longme179/HCMUE-in-3D)**.
-- Built with [Three.js](https://threejs.org/), [Rapier3D](https://rapier.rs/), [Vite](https://vite.dev/), and [Pixelorama](https://orama-interactive.itch.io/pixelorama).
+- Surrounding urban footprints inspired by map data from [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL).
+- Built with [Three.js](https://threejs.org/), [Rapier3D](https://rapier.rs/), [Preact](https://preactjs.com/), [Vite](https://vite.dev/), and [Pixelorama](https://orama-interactive.itch.io/pixelorama).

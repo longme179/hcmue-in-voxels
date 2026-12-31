@@ -121,6 +121,8 @@ function hcmueAssetVersioningPlugin(rootDir: string, manifest: BuildAssetManifes
           .replace('./assets/voxel_manifest.json', manifest.assets.voxelManifest)
           .replace('./assets/hcmue_voxels.bin', manifest.assets.voxelBin)
           .replace('./ui/icon_incursion.png', `./ui/icon_incursion.png?v=${manifest.uiHash}`)
+          .replace('./ui/icon_build.png', `./ui/icon_build.png?v=${manifest.uiHash}`)
+          .replace('./ui/icon_shield.png', `./ui/icon_shield.png?v=${manifest.uiHash}`)
           .replaceAll(
             'https://hcmue-in-voxels.vercel.app/og_preview.jpg',
             `https://hcmue-in-voxels.vercel.app/og_preview.jpg?v=${manifest.ogHash}`

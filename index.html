@@ -3,27 +3,28 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>HCMUE in Voxels — 3D Voxel Destruction Sandbox</title>
+    <meta name="color-scheme" content="light only" />
+    <title>HCMUE in Voxels — Unofficial 3D Voxel Physics Sandbox</title>
     <link rel="icon" type="image/png" href="./ui/icon_incursion.png" />
     <meta
       name="description"
-      content="Explore and demolish a 7.84M-voxel floating island recreation of Ho Chi Minh City University of Education (280 An Duong Vuong, District 5) right in your browser with Three.js & Rapier3D physics."
+      content="Unofficial non-commercial fan-made 3D voxel physics sandbox inspired by HCMUE campus architecture. Explore, build blocks, spawn voxel mini-figs, and test Three.js & Rapier3D physics in your browser."
     />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="HCMUE in Voxels — 3D Voxel Destruction Sandbox" />
+    <meta property="og:title" content="HCMUE in Voxels — Unofficial 3D Voxel Physics Sandbox" />
     <meta
       property="og:description"
-      content="7.84M destructible voxels of HCMUE & District 5 floating above voxel clouds. Unleash Hollow Purple, Meteor Showers, Tornadoes, Lasers, and a full-scale Multiversal Incursion."
+      content="Unofficial non-commercial fan-made 3D voxel physics sandbox (7.84M voxels) inspired by HCMUE campus architecture — build, explore, and play with physics right in your browser."
     />
     <meta property="og:image" content="https://hcmue-in-voxels.vercel.app/og_preview.jpg" />
     <meta property="og:image:type" content="image/jpeg" />
     <meta property="og:image:width" content="1920" />
     <meta property="og:image:height" content="1080" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="HCMUE in Voxels — 3D Voxel Destruction Sandbox" />
+    <meta name="twitter:title" content="HCMUE in Voxels — Unofficial 3D Voxel Physics Sandbox" />
     <meta
       name="twitter:description"
-      content="Demolish a 7.84M-voxel floating island of HCMUE & District 5 in your browser."
+      content="Unofficial non-commercial 3D voxel physics sandbox & creative playground built with Three.js and Rapier3D."
     />
     <meta name="twitter:image" content="https://hcmue-in-voxels.vercel.app/og_preview.jpg" />
     <link rel="preload" href="./assets/voxel_manifest.json" as="fetch" crossorigin />
@@ -48,12 +49,40 @@
       <canvas id="scene-canvas"></canvas>
       <div id="hud-root"></div>
       <div id="loading-overlay">
-        <div class="px-panel loading-box">
-          <div id="loading-status" class="loading-title">LOADING</div>
-          <div class="loading-track">
-            <div id="loading-bar-fill" class="loading-fill"></div>
+        <div class="px-modal loading-box">
+          <div class="loading-brand">
+            <img class="px-icon loading-logo" src="./ui/icon_build.png" alt="HCMUE in Voxels" />
+            <div class="loading-brand-text">
+              <div class="loading-app-name">HCMUE IN VOXELS</div>
+              <div class="loading-sub">UNOFFICIAL FAN-MADE 3D SANDBOX</div>
+            </div>
           </div>
-          <div id="loading-pct" class="loading-pct">0%</div>
+
+          <div class="loading-progress-wrap">
+            <div class="loading-status-row">
+              <span id="loading-status" class="loading-title">LOADING</span>
+              <span id="loading-pct" class="loading-pct">0%</span>
+            </div>
+            <div class="loading-track">
+              <div id="loading-bar-fill" class="loading-fill"></div>
+            </div>
+          </div>
+
+          <div class="px-inset loading-disclaimer" id="loading-disclaimer">
+            <div class="disclaimer-head">
+              <img class="px-icon px-icon-16" src="./ui/icon_shield.png" alt="Notice" />
+              <span>UNOFFICIAL PERSONAL PROJECT · DISCLAIMER</span>
+            </div>
+            <p class="disclaimer-vi">
+              <strong>Miễn trừ trách nhiệm:</strong> Đây là <strong>dự án cá nhân phi chính thức, phi thương mại</strong> nhằm thử nghiệm kỹ thuật đồ họa 3D.
+              Trang web <strong>không đại diện, không liên kết và không được bảo trợ</strong> bởi Trường ĐH Sư phạm TP.HCM
+              (HCMUE) hay bất kỳ tổ chức nào. Mọi hiệu ứng mô phỏng vật lý hoàn toàn mang tính hư cấu.
+            </p>
+            <p class="disclaimer-en">
+              Unofficial, non-commercial personal fan demo for 3D graphics &amp; physics education. Not affiliated with or
+              endorsed by HCMUE or any institution. All voxel physics effects are purely fictional.
+            </p>
+          </div>
         </div>
       </div>
     </div>
