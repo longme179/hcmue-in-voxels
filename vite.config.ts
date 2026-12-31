@@ -9,6 +9,7 @@ interface BuildAssetManifest {
   binHash: string;
   hdrHash: string;
   uiHash: string;
+  ogHash: string;
   codeHash: string;
   totalSolidVoxels: number;
   shapeCount: number;
@@ -73,9 +74,11 @@ function computeAssetManifest(rootDir: string): BuildAssetManifest {
   const binHash = sha256File(binPath);
   const hdrHash = sha256File(hdrPath);
   const uiHash = sha256Directory(uiDir);
+  const ogPath = path.join(rootDir, 'public', 'og_preview.jpg');
+  const ogHash = fs.existsSync(ogPath) ? sha256File(ogPath) : 'none';
   const codeHash = sha256Tree([path.join(rootDir, 'index.html'), path.join(rootDir, 'src')]);
   const appVersion = createHash('sha256')
-    .update(`${manifestHash}:${binHash}:${hdrHash}:${uiHash}:${codeHash}`)
+    .update(`${manifestHash}:${binHash}:${hdrHash}:${uiHash}:${ogHash}:${codeHash}`)
     .digest('hex')
     .slice(0, 12);
 
@@ -90,6 +93,7 @@ function computeAssetManifest(rootDir: string): BuildAssetManifest {
     binHash,
     hdrHash,
     uiHash,
+    ogHash,
     codeHash,
     totalSolidVoxels: Number(parsed.totalSolidVoxels ?? 0),
     shapeCount: Array.isArray(parsed.shapes) ? parsed.shapes.length : 0,
@@ -116,7 +120,11 @@ function hcmueAssetVersioningPlugin(rootDir: string, manifest: BuildAssetManifes
         return html
           .replace('./assets/voxel_manifest.json', manifest.assets.voxelManifest)
           .replace('./assets/hcmue_voxels.bin', manifest.assets.voxelBin)
-          .replace('./ui/icon_incursion.png', `./ui/icon_incursion.png?v=${manifest.uiHash}`);
+          .replace('./ui/icon_incursion.png', `./ui/icon_incursion.png?v=${manifest.uiHash}`)
+          .replaceAll(
+            'https://hcmue-in-voxels.vercel.app/og_preview.jpg',
+            `https://hcmue-in-voxels.vercel.app/og_preview.jpg?v=${manifest.ogHash}`
+          );
       },
     },
     configureServer(server) {
