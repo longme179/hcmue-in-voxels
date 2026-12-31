@@ -2,7 +2,7 @@
 
 # HCMUE in Voxels
 
-**A 6.77M-voxel floating island destruction sandbox of Ho Chi Minh City University of Education (280 An Dương Vương, District 5) — built for the browser with Three.js, TypeScript, and Rapier3D WASM.**
+**A 7.84M-voxel floating island destruction sandbox of Ho Chi Minh City University of Education (280 An Dương Vương, District 5) — built for the browser with Three.js, TypeScript, and Rapier3D WASM.**
 
 [![Play Live](https://img.shields.io/badge/PLAY_LIVE-hcmue--in--voxels.vercel.app-f97316?style=for-the-badge&logo=vercel&logoColor=white)](https://hcmue-in-voxels.vercel.app)
 [![WebGPU](https://img.shields.io/badge/WebGPU_+_WebGL2-Three.js_r188-6d28d9?style=for-the-badge&logo=threedotjs&logoColor=white)](https://threejs.org/)
@@ -12,7 +12,7 @@
 <br />
 
 <a href="https://hcmue-in-voxels.vercel.app">
-  <img src="docs/demo_hero.jpg" alt="HCMUE in Voxels — Floating Voxel Island at Golden Hour" width="100%" />
+  <img src="docs/demo_hero.png" alt="HCMUE in Voxels — Floating Voxel Island at Golden Hour" width="100%" />
 </a>
 
 <sub><i>Full floating voxel island of HCMUE & surrounding District 5 blocks hovering above voxel clouds in golden-hour sunset lighting.</i></sub>
@@ -26,13 +26,13 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/demo_campus.jpg" alt="HCMUE Campus 2x High-Res Voxels" width="100%" />
+      <img src="docs/demo_campus.png" alt="HCMUE Campus 2x High-Res Voxels" width="100%" />
       <br />
       <b>2× High-Resolution Voxel Campus</b><br />
-      <sub>0.38 m voxels for HCMUE (Front Gate, Blocks A–K, Library G, Gym, Courtyard) with procedural multi-story interior floor slabs and partition walls.</sub>
+      <sub>0.38 m voxels for HCMUE (Front Gate, Blocks A–K, Library G, Annex West D, Gym, Courtyard) with procedural multi-story interior floor slabs and partition walls.</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/demo_purple.jpg" alt="Hollow Purple 200% Voxel Erasure" width="100%" />
+      <img src="docs/demo_purple.png" alt="Hollow Purple 200% Voxel Erasure" width="100%" />
       <br />
       <b>Hollow Purple (100% / 200%)</b><br />
       <sub>Blue &amp; Red converge into a voxelized imaginary-mass orb that carves clean glowing erasure tunnels straight through entire campus wings.</sub>
@@ -40,13 +40,13 @@
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/demo_destruction.jpg" alt="Teardown-Style Voxel Physics & Meteor Shower" width="100%" />
+      <img src="docs/demo_destruction.png" alt="Teardown-Style Voxel Physics & Meteor Shower" width="100%" />
       <br />
       <b>Teardown-Style Structural Collapse</b><br />
       <sub>Real-time 6-neighbor BFS flood-fill detaches unsupported upper stories into falling Rapier3D rigid-body chunks and cascading voxel rubble.</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/demo_incursion.jpg" alt="Multiversal Incursion Event" width="100%" />
+      <img src="docs/demo_incursion.png" alt="Multiversal Incursion Event" width="100%" />
       <br />
       <b>Multiversal Incursion</b><br />
       <sub>An overhead burnt-orange &amp; void-black portal opens 420 m above campus, dropping a full-scale 1:1 upside-down voxel clone of the island with reverse gravity until both worlds shatter into zero-G ruins.</sub>
@@ -74,7 +74,7 @@
 - **Campus Presets**: Jump straight to **Island**, **Block A**, **Library G**, **Hall B**, **Block C**, **Gym**, or **Underside**.
 - **Time Scale**: Pause (`P`), `0.2×`, `0.5×`, or `1×` real-time physics for slow-motion collapses.
 - **Lighting & Quality**: Toggle **Day / Sunset / Night** skies and **Low / Medium / High** shadow presets inside the Pixelorama-designed settings menu.
-- **Instant Rebuild (`R`)**: Reset the entire 6.77M-voxel island cleanly at any time.
+- **Instant Rebuild (`R`)**: Reset the entire 7.84M-voxel island cleanly at any time.
 
 ---
 
@@ -82,9 +82,9 @@
 
 - **WebGPU + TSL Cinema Pipeline (Auto WebGL2 Fallback)**: Powered by Three.js r188 `WebGPURenderer` + `RenderPipeline` with **AgX Tone Mapping**, HDR **TSL Mipmap Bloom**, **GTAO Ambient Occlusion** (High preset), **Volumetric Portal God-Rays**, and pure TSL sky/portal shaders — automatically falling back to WebGL2 on unsupported browsers.
 - **32,768-Voxel WebGPU Compute Debris**: On WebGPU browsers, `VoxelDebrisPool.ts` simulates up to **32,768** debris voxels and glowing HDR sparks directly on the GPU via WGSL Compute Shaders (gravity, island deck bounce, blast waves, tornado swirl, reverse gravity, and zero-G drift), seamlessly falling back to CPU instancing with 5-to-1 clumping on WebGL2.
-- **6,775,132 Solid Voxels in a 7.5 MB Binary**: Run-length encoded (`public/assets/hcmue_voxels.bin` + `voxel_manifest.json`) across **214 voxel shapes**:
-  - `0.38 m` campus buildings (HCMUE Blocks A, B, C, H, I, J, K, Hall D, Library G, Gym, Thực Hành High School, Front Gate, trees & fixtures)
-  - `0.54 m` neighboring District 5 blocks (SGU, HCMUS, Lê Hồng Phong, Everrich, surrounding shophouses)
+- **7,839,933 Solid Voxels in a 7.87 MB Binary**: Run-length encoded (`public/assets/hcmue_voxels.bin` + `voxel_manifest.json`) across **248 voxel shapes**:
+  - `0.38 m` campus buildings (HCMUE Blocks A, B, C, H, I, J, K, Hall D, Annex West D, Library G, Gym, Thực Hành High School, Front Gate, trees & fixtures)
+  - `0.54 m` neighboring District 5 blocks (EverRich 25F U-tower, Lam Sơn Sports Complex & striped soccer pitches/pools, SGU & SGU East, Saigon Petro, HCMUS, Lê Hồng Phong, 3-carriageway Nguyễn Văn Cừ boulevard)
   - `0.66 m` unified urban ground & `2.0 m` sculpted grassy floating island crust + voxel clouds below
 - **Greedy Meshing & Dirty Sub-Chunks**: Each carved region remeshes only affected sub-chunks via `VoxelGreedyMesher.ts` and updates Rapier3D compound colliders incrementally.
 - **Real-Time Structural Connectivity**: `VoxelConnectivity.ts` runs 6-neighbor BFS flood-fill after impacts so severed towers and roof overhangs detach as dynamic rigid bodies with voxel-to-voxel collisions.
