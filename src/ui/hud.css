@@ -207,7 +207,6 @@ body,
   margin: 0 2px;
 }
 
-/* Bright Sunlit Light-Mode Loading Overlay */
 #loading-overlay {
   position: fixed;
   inset: 0;
@@ -342,7 +341,6 @@ body,
   color: var(--ink-secondary);
 }
 
-/* Top HUD Docks */
 .hud-top-left {
   position: fixed;
   top: 12px;
@@ -364,7 +362,6 @@ body,
   flex-wrap: wrap;
 }
 
-/* Graphics Settings Popover */
 .settings-popover {
   position: fixed;
   top: 68px;
@@ -407,7 +404,6 @@ body,
   line-height: 1;
 }
 
-/* Light-Mode Disclaimer & Info Modal */
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -476,7 +472,6 @@ body,
   text-decoration: underline;
 }
 
-/* Bottom Command Dock */
 .hud-bottom {
   position: fixed;
   bottom: 12px;
@@ -512,6 +507,15 @@ body,
 
 .sub-bar.hidden {
   display: none;
+}
+
+.build-toast {
+  padding: 4px 10px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-sky);
 }
 
 .swatch-row {

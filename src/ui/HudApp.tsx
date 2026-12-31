@@ -3,6 +3,7 @@ import { uiIconUrl } from '../assetManifest';
 import { CAMERA_PRESETS } from '../engine/CameraRig';
 import type { SandboxApp } from '../engine/SandboxApp';
 import { triggerCleanReload } from '../engine/versionCheck';
+import { extractBuildTokenFromLocation } from '../voxel/BuildShare';
 import {
   BUILD_MATERIALS,
   type BuildBrushSize,
@@ -61,6 +62,19 @@ interface HudAppProps {
 export function HudApp({ app, store }: HudAppProps) {
   const settingsRef = useRef<HTMLDivElement>(null);
   const settingsBtnRef = useRef<HTMLButtonElement>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const flashToast = (msg: string): void => {
+    store.buildToast.value = msg;
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      store.buildToast.value = null;
+    }, 3400);
+  };
 
   const selectTool = (tool: ToolId): void => {
     store.activeTool.value = tool;
@@ -166,11 +180,24 @@ export function HudApp({ app, store }: HudAppProps) {
       }
     };
 
+    const onHashChange = (): void => {
+      const token = extractBuildTokenFromLocation();
+      if (!token) return;
+      void app.tools.importBuildFromToken(token).then((res) => {
+        flashToast(res.message);
+      });
+    };
+
     window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('hashchange', onHashChange);
     return () => {
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('hashchange', onHashChange);
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
     };
   }, [app, store]);
 
@@ -318,7 +345,7 @@ export function HudApp({ app, store }: HudAppProps) {
           <button
             class={`px-btn ${mode === 'erase' ? 'danger' : ''}`}
             data-bmode="erase"
-            title="Erase placed blocks (or Alt+Click)"
+            title="Erase placed blocks or sculpt campus walls (Alt+Click)"
             onClick={() => setBuildMode('erase')}
           >
             Erase
@@ -348,6 +375,53 @@ export function HudApp({ app, store }: HudAppProps) {
               />
             ))}
           </div>
+          <span class="px-sep" />
+          {blockCount > 0 && (
+            <>
+              <button
+                class="px-btn sky"
+                id="btn-share-build"
+                title="Copy zero-cost URL share link (#build=...)"
+                onClick={() => {
+                  void app.tools.shareBuildLink().then((res) => flashToast(res.message));
+                }}
+              >
+                Share
+              </button>
+              <button
+                class="px-btn"
+                id="btn-export-build"
+                title="Download .hcmuebuild file"
+                onClick={() => {
+                  void app.tools.exportBuildFile().then((res) => flashToast(res.message));
+                }}
+              >
+                Export
+              </button>
+            </>
+          )}
+          <button
+            class="px-btn"
+            id="btn-import-build"
+            title="Import .hcmuebuild file or share link text"
+            onClick={() => importInputRef.current?.click()}
+          >
+            Import
+          </button>
+          <input
+            ref={importInputRef}
+            id="input-import-build"
+            type="file"
+            accept=".hcmuebuild,.txt"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const input = e.currentTarget as HTMLInputElement;
+              const file = input.files?.[0];
+              input.value = '';
+              if (!file) return;
+              void app.tools.importBuildFromFile(file).then((res) => flashToast(res.message));
+            }}
+          />
           {(blockCount > 0 || hasSaved) && (
             <>
               <span class="px-sep" />
@@ -656,6 +730,11 @@ export function HudApp({ app, store }: HudAppProps) {
       )}
 
       <div class="hud-bottom">
+        {store.buildToast.value && (
+          <div class="px-panel build-toast" id="build-toast" role="status">
+            {store.buildToast.value}
+          </div>
+        )}
         {renderSubpanel()}
         <div class="hotbar-row">
           <div class="px-panel hotbar-hand">

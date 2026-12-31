@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { BUILD_MATERIALS, type BuildBrushSize, type BuildMaterialId } from '../types';
+import type { SharedChunkEntry } from './BuildShare';
 import { ChunkStorage, decodeChunkRle, encodeChunkRle, type StoredChunkRecord } from './ChunkStorage';
 import type { VoxelDebrisPool } from './VoxelDebrisPool';
 import { buildGreedyVoxelGeometry } from './VoxelGreedyMesher';
@@ -172,6 +173,50 @@ export class SparseChunkGrid {
 
   public getActiveChunkCount(): number {
     return this.chunks.size;
+  }
+
+  public forEachChunkInAABB(
+    minX: number,
+    minY: number,
+    minZ: number,
+    maxX: number,
+    maxY: number,
+    maxZ: number,
+    fn: (chunk: SparseVoxelChunk) => void
+  ): void {
+    if (this.chunks.size === 0) return;
+    const cx0 = Math.floor(minX / BUILD_CHUNK_WORLD_SIZE);
+    const cx1 = Math.floor(maxX / BUILD_CHUNK_WORLD_SIZE);
+    const cz0 = Math.floor(minZ / BUILD_CHUNK_WORLD_SIZE);
+    const cz1 = Math.floor(maxZ / BUILD_CHUNK_WORLD_SIZE);
+    for (let cx = cx0; cx <= cx1; cx++) {
+      for (let cz = cz0; cz <= cz1; cz++) {
+        const col = this.columns.get(columnKey(cx, cz));
+        if (!col) continue;
+        for (let i = col.length - 1; i >= 0; i--) {
+          const ch = col[i];
+          if (ch.solidCount > 0 && ch.maxY >= minY && ch.minY <= maxY) {
+            fn(ch);
+          }
+        }
+      }
+    }
+  }
+
+  public notifyCollisionCarve(
+    chunk: SparseVoxelChunk,
+    carvedCount: number,
+    world?: RAPIER.World
+  ): void {
+    if (carvedCount <= 0) return;
+    this.totalSolidCount = Math.max(0, this.totalSolidCount - carvedCount);
+    chunk.meshDirty = true;
+    chunk.colliderDirty = true;
+    this.dirtyMeshes.add(chunk);
+    if (chunk.solidCount <= 0) {
+      this.removeChunkIfEmpty(chunk, world);
+    }
+    this.onCountChange?.(this.totalSolidCount, this.persistedChunkCount > 0);
   }
 
   public hasChunksNearAABB(
@@ -1105,6 +1150,8 @@ export class SparseChunkGrid {
       }
     }
     await this.storage.saveBatch(upserts, deletes);
+    this.persistedChunkCount = this.chunks.size;
+    this.onCountChange?.(this.totalSolidCount, this.persistedChunkCount > 0);
   }
 
   public async loadFromStorage(world?: RAPIER.World): Promise<number> {
@@ -1163,6 +1210,82 @@ export class SparseChunkGrid {
     this.columns.clear();
     this.dirtyMeshes.clear();
     this.totalSolidCount = 0;
+  }
+
+  public exportChunkRecords(): SharedChunkEntry[] {
+    const out: SharedChunkEntry[] = [];
+    for (const chunk of this.chunks.values()) {
+      if (chunk.solidCount <= 0) continue;
+      out.push({
+        cx: chunk.cx,
+        cy: chunk.cy,
+        cz: chunk.cz,
+        rle: encodeChunkRle(chunk.data),
+      });
+    }
+    return out;
+  }
+
+  public async importChunkRecords(
+    entries: SharedChunkEntry[],
+    world?: RAPIER.World,
+    mode: 'merge' | 'replace' = 'merge'
+  ): Promise<{ importedVoxels: number; totalVoxels: number }> {
+    if (mode === 'replace') {
+      await this.clearAllBuilds(world);
+    }
+
+    let importedVoxels = 0;
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+
+    for (let e = 0; e < entries.length; e++) {
+      const rec = entries[e];
+      if (!rec.rle || rec.rle.byteLength === 0) continue;
+      const decoded = decodeChunkRle(rec.rle, SPARSE_CHUNK_VOLUME);
+      const chunk = this.getOrCreateChunk(rec.cx, rec.cy, rec.cz);
+      let touched = false;
+
+      for (let i = 0; i < SPARSE_CHUNK_VOLUME; i++) {
+        const val = decoded[i];
+        if (val === 0) continue;
+        const clamped = val <= BUILD_MATERIALS.length ? val : 1;
+        const prev = chunk.data[i];
+        if (prev !== clamped) {
+          chunk.data[i] = clamped;
+          if (prev === 0) {
+            chunk.solidCount++;
+            this.totalSolidCount++;
+          }
+          importedVoxels++;
+          touched = true;
+        }
+      }
+
+      if (touched) {
+        chunk.meshDirty = true;
+        chunk.colliderDirty = true;
+        this.dirtyMeshes.add(chunk);
+        this.dirtyPersistKeys.add(chunk.key);
+        if (chunk.minX < minX) minX = chunk.minX;
+        if (chunk.maxX > maxX) maxX = chunk.maxX;
+        if (chunk.minZ < minZ) minZ = chunk.minZ;
+        if (chunk.maxZ > maxZ) maxZ = chunk.maxZ;
+      } else if (chunk.solidCount <= 0) {
+        this.removeChunkIfEmpty(chunk, world);
+      }
+    }
+
+    if (importedVoxels > 0) {
+      this.flushDirtyMeshes(world);
+      this.persistedChunkCount = Math.max(this.persistedChunkCount, this.chunks.size);
+      await this.flushSaveNow();
+      this.onCountChange?.(this.totalSolidCount, this.persistedChunkCount > 0);
+      if (minX <= maxX && minZ <= maxZ) {
+        this.onRegionChanged?.({ minX: minX - 1, maxX: maxX + 1, minZ: minZ - 1, maxZ: maxZ + 1 });
+      }
+    }
+
+    return { importedVoxels, totalVoxels: this.totalSolidCount };
   }
 
   public async clearAllBuilds(world?: RAPIER.World): Promise<void> {

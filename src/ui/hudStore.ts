@@ -31,6 +31,7 @@ export interface HudStore {
   buildMaterial: Signal<BuildMaterialId>;
   placedBlockCount: Signal<number>;
   hasSavedBuilds: Signal<boolean>;
+  buildToast: Signal<string | null>;
   npcSpawnBatch: Signal<NpcSpawnBatch>;
   npcCount: Signal<number>;
   pendingUpdateVersion: Signal<string | null>;
@@ -60,6 +61,7 @@ export function createHudStore(
     buildMaterial: signal<BuildMaterialId>(1),
     placedBlockCount: signal<number>(initialPlacedBlocks),
     hasSavedBuilds: signal<boolean>(initialHasSavedBuilds),
+    buildToast: signal<string | null>(null),
     npcSpawnBatch: signal<NpcSpawnBatch>(5),
     npcCount: signal<number>(initialNpcCount),
     pendingUpdateVersion: signal<string | null>(null),

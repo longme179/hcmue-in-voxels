@@ -12,6 +12,14 @@ import {
 } from '../types';
 import type { VoxelWorld } from '../voxel/VoxelWorld';
 import {
+  BUILD_HASH_PREFIX,
+  MAX_URL_TOKEN_CHARS,
+  decodeBuildBytes,
+  decodeBuildFromUrlToken,
+  encodeBuildBytes,
+  encodeBuildToUrlToken,
+} from '../voxel/BuildShare';
+import {
   createHollowPurpleVisual,
   createIncursionVisual,
   createMeteorMesh,
@@ -77,9 +85,11 @@ const PURPLE_LAUNCH_TIME_SEC = 1.05;
 const INCURSION_PORTAL_Y = 420;
 const INCURSION_EMERGE_START_Y = 506;
 const INCURSION_CLIP_CLEAR_Y = 286;
-const INCURSION_SHATTER_START_Y = 46;
-const INCURSION_FINAL_DECK_Y = 8;
-const INCURSION_DESCENT_SPEED_MPS = 12.0;
+const INCURSION_CONTACT_SLOW_Y = 148;
+const INCURSION_SHATTER_START_Y = 10;
+const INCURSION_FINAL_DECK_Y = 2;
+const INCURSION_DESCENT_SPEED_MPS = 15.0;
+const INCURSION_CONTACT_SPEED_MPS = 6.5;
 const INCURSION_YAW_RAD = THREE.MathUtils.degToRad(10);
 const INCURSION_FINAL_TILT_X = THREE.MathUtils.degToRad(3.2);
 const INCURSION_FINAL_TILT_Z = THREE.MathUtils.degToRad(-2.2);
@@ -352,11 +362,104 @@ export class ToolManager {
     const hit = this.raycastSurface();
     if (!hit) return;
     if (this.buildMode === 'erase' || altErase) {
-      this.voxelWorld.sparseGrid.eraseBrushAt(hit.point, hit.normal, this.buildBrushSize, this.voxelWorld.world);
+      this.voxelWorld.eraseBuildBrushAt(hit.point, hit.normal, this.buildBrushSize);
     } else {
       this.voxelWorld.sparseGrid.placeBrushAt(hit.point, hit.normal, this.buildBrushSize, this.buildMaterial);
     }
     this.reticleDirty = true;
+  }
+
+  public async exportBuildFile(): Promise<{ ok: boolean; message: string }> {
+    const entries = this.voxelWorld.sparseGrid.exportChunkRecords();
+    if (entries.length === 0) {
+      return { ok: false, message: 'No blocks to export' };
+    }
+    const bytes = await encodeBuildBytes(entries);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'hcmue-build.hcmuebuild';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    return {
+      ok: true,
+      message: `Exported ${this.voxelWorld.sparseGrid.getTotalSolidCount()} blocks`,
+    };
+  }
+
+  public async shareBuildLink(): Promise<{ ok: boolean; message: string; url?: string }> {
+    const entries = this.voxelWorld.sparseGrid.exportChunkRecords();
+    if (entries.length === 0) {
+      return { ok: false, message: 'Place blocks first' };
+    }
+    const token = await encodeBuildToUrlToken(entries);
+    if (token.length > MAX_URL_TOKEN_CHARS) {
+      return { ok: false, message: 'Too large for URL, use Export' };
+    }
+    const shareUrl = `${window.location.origin}${window.location.pathname}${BUILD_HASH_PREFIX}${token}`;
+    try {
+      window.history.replaceState(null, '', `${BUILD_HASH_PREFIX}${token}`);
+    } catch {}
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+        copied = true;
+      } catch {}
+    }
+    return {
+      ok: true,
+      url: shareUrl,
+      message: copied ? 'Share link copied' : 'URL updated',
+    };
+  }
+
+  public async importBuildFromFile(file: File): Promise<{ ok: boolean; importedVoxels: number; message: string }> {
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      let entries;
+      if (file.name.endsWith('.txt') || buf[0] === 0x23 || buf[0] === 0x68) {
+        const text = new TextDecoder().decode(buf);
+        entries = await decodeBuildFromUrlToken(text);
+      } else {
+        entries = await decodeBuildBytes(buf);
+      }
+      const res = await this.voxelWorld.sparseGrid.importChunkRecords(entries, this.voxelWorld.world, 'merge');
+      return {
+        ok: true,
+        importedVoxels: res.importedVoxels,
+        message: `Imported ${res.importedVoxels} blocks`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        importedVoxels: 0,
+        message: err instanceof Error ? err.message : 'Invalid build file',
+      };
+    }
+  }
+
+  public async importBuildFromToken(rawInput: string): Promise<{ ok: boolean; importedVoxels: number; message: string }> {
+    try {
+      const entries = await decodeBuildFromUrlToken(rawInput);
+      const res = await this.voxelWorld.sparseGrid.importChunkRecords(entries, this.voxelWorld.world, 'merge');
+      return {
+        ok: true,
+        importedVoxels: res.importedVoxels,
+        message: `Loaded ${res.importedVoxels} shared blocks`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        importedVoxels: 0,
+        message: err instanceof Error ? err.message : 'Invalid share link',
+      };
+    }
   }
 
   private spawnNpcsAtCursor(): void {
@@ -755,7 +858,11 @@ export class ToolManager {
 
     if (!inc.crashed) {
       if (simDt > 0 && inc.currentY > INCURSION_FINAL_DECK_Y) {
-        const curSpeed = inc.shatterStarted ? INCURSION_DESCENT_SPEED_MPS * 0.48 : INCURSION_DESCENT_SPEED_MPS;
+        const curSpeed = inc.shatterStarted
+          ? INCURSION_CONTACT_SPEED_MPS * 0.65
+          : inc.currentY <= INCURSION_CONTACT_SLOW_Y
+          ? INCURSION_CONTACT_SPEED_MPS
+          : INCURSION_DESCENT_SPEED_MPS;
         inc.currentY = Math.max(INCURSION_FINAL_DECK_Y, inc.currentY - curSpeed * simDt);
       }
 
@@ -816,7 +923,7 @@ export class ToolManager {
             this.voxelWorld.applySubtleReverseGravity(inc.currentY, riseIn, simDt);
           }
 
-          if (inc.currentY < 178) {
+          if (inc.currentY < 165) {
             this.voxelWorld.stepIncursionIslandCollision(false);
           }
 

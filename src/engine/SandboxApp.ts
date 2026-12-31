@@ -3,6 +3,7 @@ import { WebGPURenderer } from 'three/webgpu';
 import { ASSET_MANIFEST } from '../assetManifest';
 import { NpcSystem } from '../npc/NpcSystem';
 import { WalkGrid } from '../npc/WalkGrid';
+import { extractBuildTokenFromLocation } from '../voxel/BuildShare';
 import { CameraRig } from './CameraRig';
 import { SceneAtmosphere } from './SceneAtmosphere';
 import { ToolManager, type ToolStateCallbacks } from '../tools/ToolManager';
@@ -155,6 +156,7 @@ export class SandboxApp {
   private lastTime = 0;
   private shadowRefreshCooldown = 0;
   private initialized = false;
+  public initialToastMessage: string | null = null;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -228,6 +230,14 @@ export class SandboxApp {
     const bundle = await preload;
     this.voxelWorld.finishInitFromPreload(bundle, onProgress);
     await this.voxelWorld.sparseGrid.loadFromStorage(this.voxelWorld.world);
+
+    const sharedToken = extractBuildTokenFromLocation();
+    if (sharedToken) {
+      const importRes = await this.tools.importBuildFromToken(sharedToken);
+      if (importRes.ok && importRes.importedVoxels > 0) {
+        this.initialToastMessage = importRes.message;
+      }
+    }
 
     this.atmosphere.markShadowsDirty();
     this.lastTime = performance.now();

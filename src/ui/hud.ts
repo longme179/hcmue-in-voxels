@@ -8,6 +8,7 @@ import { createHudStore, type HudStore } from './hudStore';
 export class SandboxHUD {
   private readonly root: HTMLElement;
   private readonly store: HudStore;
+  private toastTimer: number | null = null;
 
   constructor(root: HTMLElement, app: SandboxApp) {
     this.root = root;
@@ -18,6 +19,20 @@ export class SandboxHUD {
       app.npcSystem.getCount()
     );
     render(h(HudApp, { app, store: this.store }), this.root);
+    if (app.initialToastMessage) {
+      this.showToast(app.initialToastMessage);
+    }
+  }
+
+  public showToast(message: string): void {
+    this.store.buildToast.value = message;
+    if (this.toastTimer !== null) {
+      window.clearTimeout(this.toastTimer);
+    }
+    this.toastTimer = window.setTimeout(() => {
+      this.toastTimer = null;
+      this.store.buildToast.value = null;
+    }, 3400);
   }
 
   public setTornadoCount(count: number): void {

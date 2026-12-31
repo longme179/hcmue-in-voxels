@@ -2,9 +2,16 @@ import * as THREE from 'three';
 import { ClippingGroup, type WebGPURenderer } from 'three/webgpu';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { ASSET_MANIFEST, withCacheBust } from '../assetManifest';
-import type { LoadProgress } from '../types';
-import { BUILD_PALETTE, BUILD_VOXEL_SIZE, SparseChunkGrid, type DirtyBoundsXZ } from './SparseChunkGrid';
+import type { BuildBrushSize, LoadProgress } from '../types';
+import {
+  BUILD_PALETTE,
+  BUILD_VOXEL_SIZE,
+  SPARSE_CHUNK_SIZE,
+  SparseChunkGrid,
+  type DirtyBoundsXZ,
+} from './SparseChunkGrid';
 import { RuntimeWorkerPool, type RuntimeWorkerStats } from './RuntimeWorkerPool';
+import { UnifiedVoxelGrid } from './UnifiedVoxelGrid';
 import { extractDisconnectedVoxelIslands, splitDynamicVoxelGrid } from './VoxelConnectivity';
 import { VoxelDebrisPool } from './VoxelDebrisPool';
 import { buildGreedyVoxelGeometry, rawToBufferGeometry } from './VoxelGreedyMesher';
@@ -21,8 +28,10 @@ const COARSE_COLLIDER_STEP = 4;
 const SPATIAL_CELL_SIZE = 16;
 const COLLIDER_EVICT_SEC = 10.0;
 const CONNECTIVITY_COALESCE_SEC = 0.14;
+const INCURSION_CONNECTIVITY_COALESCE_SEC = 0.06;
 const FRAME_WORK_BUDGET_MS = 3.2;
-const INCURSION_FRAME_BUDGET_MS = 4.0;
+const INCURSION_FRAME_BUDGET_MS = 5.5;
+const INCURSION_COLLISION_BUDGET_MS = 6.2;
 const COLLIDER_BUILD_BUDGET_MS = 1.5;
 const EMPTY_UINT8 = new Uint8Array(0);
 const EMPTY_UINT32 = new Uint32Array(0);
@@ -30,6 +39,15 @@ const EMPTY_UINT32 = new Uint32Array(0);
 export interface VoxelPreloadBundle {
   manifest: VoxelManifest;
   meshResult: WorkerBucketMeshResult;
+}
+
+export interface IncursionCollisionStats {
+  totalContactVoxelsCarved: number;
+  mainVoxelsCrushed: number;
+  mirrorVoxelsCrushed: number;
+  userVoxelsCrushed: number;
+  activeOverlapPairs: number;
+  collisionTicks: number;
 }
 
 const COARSE_OCC = new Uint8Array(512);
@@ -116,6 +134,7 @@ export interface StaticVoxelObject {
   solidMinY: number;
   solidMaxY: number;
   lastQueryStamp: number;
+  unifiedQueryStamp: number;
 }
 
 export interface DynamicVoxelBody {
@@ -308,6 +327,7 @@ export class VoxelWorld {
   public readonly dynamicBodiesRoot = new THREE.Group();
   public readonly debris: VoxelDebrisPool;
   public readonly sparseGrid: SparseChunkGrid;
+  public readonly unifiedGrid: UnifiedVoxelGrid;
 
   private onRegionChanged?: (bounds: DirtyBoundsXZ) => void;
   private onBlastOccurred?: (center: THREE.Vector3, radius: number, blastSpeed: number) => void;
@@ -351,6 +371,16 @@ export class VoxelWorld {
   private mirrorBatchPrepCursor = SPATIAL_BUCKET_COUNT;
   private collisionCursor = 0;
   private antiGravPluckTimer = 0;
+  private incursionNpcBlastTimer = 0;
+  private tmpUnifiedCandidates: StaticVoxelObject[] = [];
+  private incursionStats: IncursionCollisionStats = {
+    totalContactVoxelsCarved: 0,
+    mainVoxelsCrushed: 0,
+    mirrorVoxelsCrushed: 0,
+    userVoxelsCrushed: 0,
+    activeOverlapPairs: 0,
+    collisionTicks: 0,
+  };
 
   private gridMinX = -320;
   private gridMinZ = -360;
@@ -428,6 +458,7 @@ export class VoxelWorld {
       metalness: 0.04,
     });
     this.sparseGrid = new SparseChunkGrid(this.sharedVoxelMat);
+    this.unifiedGrid = new UnifiedVoxelGrid(this.sparseGrid, () => this.manifest?.palette ?? []);
     this.islandRoot.add(this.sparseGrid.root);
   }
 
@@ -460,6 +491,10 @@ export class VoxelWorld {
 
   public disposeWorkers(): void {
     this.runtimeWorkers.dispose();
+  }
+
+  public getIncursionCollisionStats(): IncursionCollisionStats {
+    return { ...this.incursionStats };
   }
 
   private static validateVoxelPayload(
@@ -650,6 +685,7 @@ export class VoxelWorld {
         solidMinY: 0,
         solidMaxY: sy - 1,
         lastQueryStamp: 0,
+        unifiedQueryStamp: 0,
       };
 
       this.staticObjects.push(obj);
@@ -657,6 +693,7 @@ export class VoxelWorld {
 
     this.attachWorkerBatches(bundle.meshResult.buckets);
     this.buildSpatialIndex();
+    this.unifiedGrid.rebuildStaticIndex(this.staticObjects);
     onProgress?.({ fraction: 1.0, status: 'Ready', detail: '' });
   }
 
@@ -817,7 +854,6 @@ export class VoxelWorld {
       const bucket = this.batchBuckets[b];
       if (!bucket) continue;
       if (bucket.dirty && bucket.dirtyMax > bucket.dirtyMin) {
-        bucket.indexAttr.clearUpdateRanges();
         bucket.indexAttr.addUpdateRange(bucket.dirtyMin, bucket.dirtyMax - bucket.dirtyMin);
         bucket.indexAttr.needsUpdate = true;
         bucket.dirty = false;
@@ -825,7 +861,6 @@ export class VoxelWorld {
         bucket.dirtyMax = 0;
       }
       if (bucket.mirrorDirty && bucket.mirrorIndexAttr && bucket.mirrorIndexArray && bucket.mirrorDirtyMax > bucket.mirrorDirtyMin) {
-        bucket.mirrorIndexAttr.clearUpdateRanges();
         bucket.mirrorIndexAttr.addUpdateRange(bucket.mirrorDirtyMin, bucket.mirrorDirtyMax - bucket.mirrorDirtyMin);
         bucket.mirrorIndexAttr.needsUpdate = true;
         bucket.mirrorDirty = false;
@@ -929,10 +964,6 @@ export class VoxelWorld {
         }
       }
     }
-  }
-
-  private forEachStaticInXZ(minX: number, maxX: number, minZ: number, maxZ: number, fn: (obj: StaticVoxelObject) => void): void {
-    this.forEachInGridXZ(this.spatialCells, minX, maxX, minZ, maxZ, fn);
   }
 
   private worldToMirrorLocal(wx: number, wy: number, wz: number, out: THREE.Vector3): THREE.Vector3 {
@@ -1383,6 +1414,7 @@ export class VoxelWorld {
         solidMinY: 0,
         solidMaxY: sy - 1,
         lastQueryStamp: 0,
+        unifiedQueryStamp: 0,
       };
 
       this.mirrorObjects.push(mObj);
@@ -1401,6 +1433,15 @@ export class VoxelWorld {
 
     this.collisionCursor = 0;
     this.antiGravPluckTimer = 0;
+    this.incursionNpcBlastTimer = 0;
+    this.incursionStats = {
+      totalContactVoxelsCarved: 0,
+      mainVoxelsCrushed: 0,
+      mirrorVoxelsCrushed: 0,
+      userVoxelsCrushed: 0,
+      activeOverlapPairs: 0,
+      collisionTicks: 0,
+    };
     this.mirrorActive = true;
     this.mirrorSettled = false;
     this.mirrorIslandRoot.visible = true;
@@ -1744,7 +1785,7 @@ export class VoxelWorld {
 
                 const canCarveOther = bothBuildings
                   || (!fineIsBldgOtherTerrain && this.isShallowTerrainCrust(other, oiy))
-                  || (fineIsBldgOtherTerrain && this.isShallowTerrainCrust(other, oiy) && jag < 0.72);
+                  || (fineIsBldgOtherTerrain && this.isShallowTerrainCrust(other, oiy) && jag < 0.78);
                 if (canCarveOther) {
                   if (carvedOther === 0) {
                     this.ensureMutableData(other);
@@ -1762,7 +1803,7 @@ export class VoxelWorld {
                   sumOy += oiy;
                   sumOz += oiz;
 
-                  if (bothBuildings && jag > 0.56) {
+                  if (bothBuildings && jag > 0.52) {
                     const ony = oiy + otherCrushDirY;
                     if (ony >= 0 && ony < oSy) {
                       const onIdx = oix * oStrideX + ony * oStrideY + oiz;
@@ -1777,8 +1818,9 @@ export class VoxelWorld {
                   }
                 }
 
-                if (debrisBudget.remaining > 0 && (carvedFine <= 3 || carvedFine % 18 === 0)) {
-                  const pal = this.manifest.palette[fPid] ?? [180, 175, 168, 0];
+                if (debrisBudget.remaining > 0 && (carvedFine <= 6 || carvedFine % 11 === 0)) {
+                  const emitPid = (carvedFine & 1) === 0 ? fPid : oPid;
+                  const pal = this.manifest.palette[emitPid] ?? [180, 175, 168, 0];
                   const lx = fine.minX + (fx + 0.5) * fVs;
                   const ly = fine.minY + (fy + 0.5) * fVs;
                   const lz = fine.minZ + (fz + 0.5) * fVs;
@@ -1788,20 +1830,20 @@ export class VoxelWorld {
                     wx = this.tmpWorld.x; wy = this.tmpWorld.y; wz = this.tmpWorld.z;
                   }
                   const ang = jag * Math.PI * 2;
-                  const spd = 4.5 + (jag * 7.5);
+                  const spd = 6.0 + jag * 10.5;
                   this.debris.spawnVoxel(
                     wx, wy, wz,
                     Math.cos(ang) * spd,
-                    (Math.random() - 0.55) * 5.0,
+                    (Math.random() - 0.5) * 6.5,
                     Math.sin(ang) * spd,
                     Math.min(0.95, fVs),
                     pal[0], pal[1], pal[2]
                   );
                   debrisBudget.remaining--;
 
-                  if (debrisBudget.dustRemaining > 0 && carvedFine % 54 === 0) {
+                  if (debrisBudget.dustRemaining > 0 && carvedFine % 28 === 0) {
                     this.tmpVec.set(wx, wy, wz);
-                    this.debris.burstSmokeFire(this.tmpVec, 2, 3.5, 0.08);
+                    this.debris.burstSmokeFire(this.tmpVec, 2, 4.2, 0.16);
                     debrisBudget.dustRemaining--;
                   }
                 }
@@ -1826,15 +1868,18 @@ export class VoxelWorld {
       if (!fine.spec.isTerrain) {
         const invC = 1 / carvedFine;
         fine.needsConnectivity = true;
-        fine.connectivityCooldown = CONNECTIVITY_COALESCE_SEC;
+        fine.connectivityCooldown = Math.min(fine.connectivityCooldown, INCURSION_CONNECTIVITY_COALESCE_SEC);
+        if (fine.connectivityCooldown <= 0) fine.connectivityCooldown = INCURSION_CONNECTIVITY_COALESCE_SEC;
         fine.lastTriggerPos.set(
           fine.minX + sumFx * invC * fVs,
           fine.minY + sumFy * invC * fVs,
           fine.minZ + sumFz * invC * fVs
         );
-        fine.lastTriggerSpeed = 16;
+        fine.lastTriggerSpeed = 18;
         this.pendingConnectivityObjs.add(fine);
       }
+      if (fine.isMirror) this.incursionStats.mirrorVoxelsCrushed += carvedFine;
+      else this.incursionStats.mainVoxelsCrushed += carvedFine;
     }
 
     if (carvedOther > 0) {
@@ -1848,28 +1893,173 @@ export class VoxelWorld {
       if (!other.spec.isTerrain) {
         const invC = 1 / carvedOther;
         other.needsConnectivity = true;
-        other.connectivityCooldown = CONNECTIVITY_COALESCE_SEC;
+        other.connectivityCooldown = Math.min(other.connectivityCooldown, INCURSION_CONNECTIVITY_COALESCE_SEC);
+        if (other.connectivityCooldown <= 0) other.connectivityCooldown = INCURSION_CONNECTIVITY_COALESCE_SEC;
         other.lastTriggerPos.set(
           other.minX + sumOx * invC * oVs,
           other.minY + sumOy * invC * oVs,
           other.minZ + sumOz * invC * oVs
         );
-        other.lastTriggerSpeed = 16;
+        other.lastTriggerSpeed = 18;
         this.pendingConnectivityObjs.add(other);
       }
+      if (other.isMirror) this.incursionStats.mirrorVoxelsCrushed += carvedOther;
+      else this.incursionStats.mainVoxelsCrushed += carvedOther;
     }
 
     return carvedFine + carvedOther;
+  }
+
+  private crushMirrorAgainstSparseGrid(
+    mObj: StaticVoxelObject,
+    mMin: THREE.Vector3,
+    mMax: THREE.Vector3,
+    debrisBudget: { remaining: number; dustRemaining: number },
+    tDeadline: number
+  ): number {
+    if (mObj.solidCount <= 0 || !this.sparseGrid.hasChunksNearAABB(mMin.x, mMin.y, mMin.z, mMax.x, mMax.y, mMax.z)) {
+      return 0;
+    }
+    if (mObj.lazyMirrorSource) {
+      this.ensureMirrorDataMaterialized(mObj);
+    }
+
+    const uVs = BUILD_VOXEL_SIZE;
+    const invUVs = 1 / uVs;
+    const S = SPARSE_CHUNK_SIZE;
+    const mInvVs = mObj.invVoxelSize;
+    const mSx = mObj.sx;
+    const mSy = mObj.sy;
+    const mSz = mObj.sz;
+    const mStrideY = mSz;
+    const mStrideX = mSy * mSz;
+    const mCy = mObj.cY;
+    const mCz = mObj.cZ;
+    let mData = mObj.data;
+    let mCounts = mObj.chunkSolidCount;
+    let mCarved = 0;
+    let uCarvedTotal = 0;
+    let mDirtyMinX = mSx, mDirtyMinY = mSy, mDirtyMinZ = mSz;
+    let mDirtyMaxX = -1, mDirtyMaxY = -1, mDirtyMaxZ = -1;
+    let hitX = 0, hitY = 0, hitZ = 0;
+
+    this.sparseGrid.forEachChunkInAABB(mMin.x, mMin.y, mMin.z, mMax.x, mMax.y, mMax.z, (chunk) => {
+      if (tDeadline > 0 && performance.now() >= tDeadline) return;
+      const ox0 = Math.max(mMin.x, chunk.minX);
+      const ox1 = Math.min(mMax.x, chunk.maxX);
+      const oy0 = Math.max(mMin.y, chunk.minY);
+      const oy1 = Math.min(mMax.y, chunk.maxY);
+      const oz0 = Math.max(mMin.z, chunk.minZ);
+      const oz1 = Math.min(mMax.z, chunk.maxZ);
+      if (ox0 >= ox1 || oy0 >= oy1 || oz0 >= oz1) return;
+
+      const ix0 = Math.max(0, Math.floor((ox0 - chunk.minX) * invUVs));
+      const ix1 = Math.min(S - 1, Math.ceil((ox1 - chunk.minX) * invUVs));
+      const iy0 = Math.max(0, Math.floor((oy0 - chunk.minY) * invUVs));
+      const iy1 = Math.min(S - 1, Math.ceil((oy1 - chunk.minY) * invUVs));
+      const iz0 = Math.max(0, Math.floor((oz0 - chunk.minZ) * invUVs));
+      const iz1 = Math.min(S - 1, Math.ceil((oz1 - chunk.minZ) * invUVs));
+      if (ix0 > ix1 || iy0 > iy1 || iz0 > iz1) return;
+
+      let chunkCarved = 0;
+      const uData = chunk.data;
+      for (let ux = ix0; ux <= ix1; ux++) {
+        const wx = chunk.minX + (ux + 0.5) * uVs;
+        const xOff = ux * S * S;
+        for (let uy = iy0; uy <= iy1; uy++) {
+          const wy = chunk.minY + (uy + 0.5) * uVs;
+          const xyOff = xOff + uy * S;
+          for (let uz = iz0; uz <= iz1; uz++) {
+            const uIdx = xyOff + uz;
+            const uMat = uData[uIdx];
+            if (uMat === 0) continue;
+            const wz = chunk.minZ + (uz + 0.5) * uVs;
+
+            this.worldToMirrorLocal(wx, wy, wz, this.tmpLocal);
+            const mix = Math.floor((this.tmpLocal.x - mObj.minX) * mInvVs);
+            const miy = Math.floor((this.tmpLocal.y - mObj.minY) * mInvVs);
+            const miz = Math.floor((this.tmpLocal.z - mObj.minZ) * mInvVs);
+            if (mix < 0 || mix >= mSx || miy < 0 || miy >= mSy || miz < 0 || miz >= mSz) continue;
+
+            const mIdx = mix * mStrideX + miy * mStrideY + miz;
+            const mPid = mData[mIdx];
+            if (mPid === 0) continue;
+
+            uData[uIdx] = 0;
+            chunk.solidCount--;
+            chunkCarved++;
+            uCarvedTotal++;
+            hitX = wx;
+            hitY = wy;
+            hitZ = wz;
+
+            if (!mObj.spec.isTerrain || this.isShallowTerrainCrust(mObj, miy)) {
+              if (mCarved === 0) {
+                this.ensureMutableData(mObj);
+                mData = mObj.data;
+                mCounts = mObj.chunkSolidCount;
+              }
+              mData[mIdx] = 0;
+              mObj.solidCount--;
+              mCounts[((mix >> 5) * mCy + (miy >> 5)) * mCz + (miz >> 5)]--;
+              if (mix < mDirtyMinX) mDirtyMinX = mix; if (mix > mDirtyMaxX) mDirtyMaxX = mix;
+              if (miy < mDirtyMinY) mDirtyMinY = miy; if (miy > mDirtyMaxY) mDirtyMaxY = miy;
+              if (miz < mDirtyMinZ) mDirtyMinZ = miz; if (miz > mDirtyMaxZ) mDirtyMaxZ = miz;
+              mCarved++;
+            }
+
+            if (debrisBudget.remaining > 0 && (uCarvedTotal <= 8 || uCarvedTotal % 4 === 0)) {
+              const pal = BUILD_PALETTE[uMat] ?? [216, 214, 208, 0];
+              const ang = hash3(ux, uy, uz) * Math.PI * 2;
+              const spd = 6.5 + Math.random() * 8.0;
+              this.debris.spawnVoxel(
+                wx, wy, wz,
+                Math.cos(ang) * spd,
+                (Math.random() - 0.45) * 6.0,
+                Math.sin(ang) * spd,
+                uVs,
+                pal[0], pal[1], pal[2]
+              );
+              debrisBudget.remaining--;
+            }
+          }
+        }
+      }
+
+      if (chunkCarved > 0) {
+        this.sparseGrid.notifyCollisionCarve(chunk, chunkCarved, this.world);
+      }
+    });
+
+    if (uCarvedTotal > 0) {
+      this.incursionStats.userVoxelsCrushed += uCarvedTotal;
+      this.sparseGrid.needsConnectivity = true;
+      this.sparseGrid.connectivityCooldown = INCURSION_CONNECTIVITY_COALESCE_SEC;
+      this.sparseGrid.lastTriggerPos.set(hitX, hitY, hitZ);
+      this.sparseGrid.lastTriggerSpeed = 18;
+    }
+
+    if (mCarved > 0) {
+      this.incursionStats.mirrorVoxelsCrushed += mCarved;
+      markDirtyBox(mObj, mDirtyMinX, mDirtyMinY, mDirtyMinZ, mDirtyMaxX, mDirtyMaxY, mDirtyMaxZ);
+      mObj.modified = true;
+      mObj.editVersion++;
+      if (mObj.solidCount <= 0 || mDirtyMinY <= mObj.solidMinY || mDirtyMaxY >= mObj.solidMaxY) {
+        this.trimObjectSolidYBounds(mObj);
+      }
+      this.pendingRemeshObjs.add(mObj);
+    }
+
+    return uCarvedTotal + mCarved;
   }
 
   public stepIncursionIslandCollision(exhaustive = false): number {
     if (!this.mirrorActive || this.mirrorObjects.length === 0) return 0;
 
     const tStart = performance.now();
-    const budgetMs = exhaustive ? 12.0 : 3.2;
+    const budgetMs = exhaustive ? 14.0 : INCURSION_COLLISION_BUDGET_MS;
     const tDeadline = exhaustive ? 0 : tStart + budgetMs;
-    const totalMirror = this.mirrorObjects.length;
-    const debrisBudget = { remaining: exhaustive ? 60 : 48, dustRemaining: exhaustive ? 8 : 6 };
+    const debrisBudget = { remaining: exhaustive ? 140 : 110, dustRemaining: exhaustive ? 18 : 14 };
     let totalCarved = 0;
 
     const mMin = this.tmpMMin;
@@ -1877,40 +2067,155 @@ export class VoxelWorld {
     const sMin = this.tmpSMin;
     const sMax = this.tmpSMax;
 
-    const runPass = (buildingsOnly: boolean): void => {
-      for (let stepIdx = 0; stepIdx < totalMirror; stepIdx++) {
-        if (!exhaustive && performance.now() >= tDeadline) break;
-        const mIdx = (this.collisionCursor + stepIdx) % totalMirror;
-        const mObj = this.mirrorObjects[mIdx];
-        if (!this.getObjectActiveWorldAABB(mObj, mMin, mMax)) continue;
-        if (mMin.y > 90 || mMax.y < -132) continue;
-
-        this.forEachStaticInXZ(mMin.x, mMax.x, mMin.z, mMax.z, (sObj) => {
-          if (!exhaustive && performance.now() >= tDeadline) return;
-          const pairIsTerrainOnly = mObj.spec.isTerrain && sObj.spec.isTerrain;
-          if (buildingsOnly && pairIsTerrainOnly) return;
-          if (!buildingsOnly && !pairIsTerrainOnly) return;
-          if (!this.getObjectActiveWorldAABB(sObj, sMin, sMax)) return;
-
-          const ox0 = Math.max(mMin.x, sMin.x);
-          const ox1 = Math.min(mMax.x, sMax.x);
-          const oy0 = Math.max(mMin.y, sMin.y);
-          const oy1 = Math.min(mMax.y, sMax.y);
-          const oz0 = Math.max(mMin.z, sMin.z);
-          const oz1 = Math.min(mMax.z, sMax.z);
-          if (ox0 >= ox1 || oy0 >= oy1 || oz0 >= oz1) return;
-
-          totalCarved += this.crushOverlappingPair(mObj, sObj, ox0, oy0, oz0, ox1, oy1, oz1, debrisBudget, tDeadline);
-        });
-      }
-    };
-
-    runPass(true);
-    if (exhaustive || performance.now() < tDeadline) {
-      runPass(false);
+    interface OverlapCandidate {
+      mObj: StaticVoxelObject;
+      sObj: StaticVoxelObject;
+      ox0: number;
+      oy0: number;
+      oz0: number;
+      ox1: number;
+      oy1: number;
+      oz1: number;
+      priority: number;
+      depth: number;
     }
 
-    this.collisionCursor = (this.collisionCursor + 17) % totalMirror;
+    const candidates: OverlapCandidate[] = [];
+    const totalMirror = this.mirrorObjects.length;
+
+    for (let mIdx = 0; mIdx < totalMirror; mIdx++) {
+      const mObj = this.mirrorObjects[mIdx];
+      if (mObj.solidCount <= 0) continue;
+      if (!this.getObjectActiveWorldAABB(mObj, mMin, mMax)) continue;
+      if (mMin.y > 92 || mMax.y < -132) continue;
+
+      totalCarved += this.crushMirrorAgainstSparseGrid(mObj, mMin, mMax, debrisBudget, tDeadline);
+
+      const hitCount = this.unifiedGrid.collectStaticShapesInAABB(
+        mMin.x,
+        mMin.y,
+        mMin.z,
+        mMax.x,
+        mMax.y,
+        mMax.z,
+        this.tmpUnifiedCandidates
+      );
+      for (let i = 0; i < hitCount; i++) {
+        const sObj = this.tmpUnifiedCandidates[i];
+        if (!this.getObjectActiveWorldAABB(sObj, sMin, sMax)) continue;
+
+        const ox0 = Math.max(mMin.x, sMin.x);
+        const ox1 = Math.min(mMax.x, sMax.x);
+        const oy0 = Math.max(mMin.y, sMin.y);
+        const oy1 = Math.min(mMax.y, sMax.y);
+        const oz0 = Math.max(mMin.z, sMin.z);
+        const oz1 = Math.min(mMax.z, sMax.z);
+        if (ox0 >= ox1 || oy0 >= oy1 || oz0 >= oz1) continue;
+
+        const priority =
+          !mObj.spec.isTerrain && !sObj.spec.isTerrain
+            ? 0
+            : !mObj.spec.isTerrain || !sObj.spec.isTerrain
+            ? 1
+            : 2;
+        candidates.push({
+          mObj,
+          sObj,
+          ox0,
+          oy0,
+          oz0,
+          ox1,
+          oy1,
+          oz1,
+          priority,
+          depth: oy1 - oy0,
+        });
+      }
+    }
+
+    candidates.sort((a, b) => a.priority - b.priority || b.depth - a.depth);
+    this.incursionStats.activeOverlapPairs = candidates.length;
+    this.incursionStats.collisionTicks++;
+
+    let contactMinX = Infinity, contactMaxX = -Infinity, contactMinZ = Infinity, contactMaxZ = -Infinity;
+    let impactX = 0, impactY = 0, impactZ = 0;
+    let hadStaticContact = false;
+
+    const pairCount = candidates.length;
+    const startOffset = pairCount > 0 ? this.collisionCursor % pairCount : 0;
+    let processedPairs = 0;
+    for (let k = 0; k < pairCount; k++) {
+      if (!exhaustive && k > 0 && performance.now() >= tDeadline) break;
+      const c = candidates[(startOffset + k) % pairCount];
+      const carved = this.crushOverlappingPair(
+        c.mObj,
+        c.sObj,
+        c.ox0,
+        c.oy0,
+        c.oz0,
+        c.ox1,
+        c.oy1,
+        c.oz1,
+        debrisBudget,
+        tDeadline
+      );
+      processedPairs++;
+      if (carved > 0) {
+        totalCarved += carved;
+        if (!hadStaticContact) {
+          hadStaticContact = true;
+          impactX = (c.ox0 + c.ox1) * 0.5;
+          impactY = (c.oy0 + c.oy1) * 0.5;
+          impactZ = (c.oz0 + c.oz1) * 0.5;
+        }
+        if (c.ox0 < contactMinX) contactMinX = c.ox0;
+        if (c.ox1 > contactMaxX) contactMaxX = c.ox1;
+        if (c.oz0 < contactMinZ) contactMinZ = c.oz0;
+        if (c.oz1 > contactMaxZ) contactMaxZ = c.oz1;
+      }
+    }
+    if (pairCount > 0) {
+      this.collisionCursor = (startOffset + Math.max(1, processedPairs)) % pairCount;
+    }
+
+    if (this.dynamicBodies.size > 0 && !this.zeroGravityActive) {
+      for (const dyn of this.dynamicBodies.values()) {
+        if (dyn.removed || dyn.age < 0.08) continue;
+        const p = dyn.mesh.position;
+        if (p.y < -40 || p.y > 140) continue;
+        this.worldToMirrorLocal(p.x, p.y + dyn.halfExtents.y * 0.65, p.z, this.tmpLocal);
+        if (this.isSolidInGridAt(this.mirrorSpatialCells, this.tmpLocal.x, this.tmpLocal.y, this.tmpLocal.z)) {
+          dyn.body.wakeUp();
+          const m = dyn.body.mass();
+          dyn.body.applyImpulse(
+            {
+              x: (Math.random() - 0.5) * m * 5.5,
+              y: -m * 7.5,
+              z: (Math.random() - 0.5) * m * 5.5,
+            },
+            true
+          );
+        }
+      }
+    }
+
+    if (totalCarved > 0) {
+      this.incursionStats.totalContactVoxelsCarved += totalCarved;
+      if (contactMinX <= contactMaxX && contactMinZ <= contactMaxZ) {
+        this.onRegionChanged?.({
+          minX: contactMinX - 1,
+          maxX: contactMaxX + 1,
+          minZ: contactMinZ - 1,
+          maxZ: contactMaxZ + 1,
+        });
+      }
+      if (hadStaticContact && this.simTime - this.incursionNpcBlastTimer >= 0.22) {
+        this.incursionNpcBlastTimer = this.simTime;
+        this.tmpVec.set(impactX, impactY, impactZ);
+        this.onBlastOccurred?.(this.tmpVec, 24, 20);
+      }
+    }
+
     return totalCarved;
   }
 
@@ -2593,6 +2898,132 @@ export class VoxelWorld {
     this.dynamicBodies.set(id, dyn);
     this.dynOrder.push(id);
     return dyn;
+  }
+
+  public eraseBuildBrushAt(
+    hitPoint: THREE.Vector3,
+    hitNormal: THREE.Vector3,
+    brushSize: BuildBrushSize
+  ): number {
+    let carvedTotal = this.sparseGrid.eraseBrushAt(hitPoint, hitNormal, brushSize, this.world);
+    const box = this.sparseGrid.computePreviewBox(hitPoint, hitNormal, brushSize, true);
+    const half = box.size * 0.5 + 0.04;
+    const minX = box.center.x - half;
+    const maxX = box.center.x + half;
+    const minY = box.center.y - half;
+    const maxY = box.center.y + half;
+    const minZ = box.center.z - half;
+    const maxZ = box.center.z + half;
+
+    const hitCount = this.unifiedGrid.collectStaticShapesInAABB(
+      minX,
+      minY,
+      minZ,
+      maxX,
+      maxY,
+      maxZ,
+      this.tmpUnifiedCandidates
+    );
+    let carvedCampus = 0;
+    let chipsSpawned = 0;
+
+    for (let i = 0; i < hitCount; i++) {
+      const obj = this.tmpUnifiedCandidates[i];
+      if (obj.solidCount <= 0) continue;
+      const vs = obj.voxelSize;
+      const invVs = obj.invVoxelSize;
+      const ix0 = Math.max(0, Math.floor((minX - obj.minX) * invVs));
+      const ix1 = Math.min(obj.sx - 1, Math.floor((maxX - obj.minX) * invVs));
+      const iy0 = Math.max(0, Math.floor((minY - obj.minY) * invVs));
+      const iy1 = Math.min(obj.sy - 1, Math.floor((maxY - obj.minY) * invVs));
+      const iz0 = Math.max(0, Math.floor((minZ - obj.minZ) * invVs));
+      const iz1 = Math.min(obj.sz - 1, Math.floor((maxZ - obj.minZ) * invVs));
+      if (ix0 > ix1 || iy0 > iy1 || iz0 > iz1) continue;
+
+      const strideY = obj.sz;
+      const strideX = obj.sy * obj.sz;
+      const cY = obj.cY;
+      const cZ = obj.cZ;
+      let data = obj.data;
+      let counts = obj.chunkSolidCount;
+      let carvedHere = 0;
+      let dMinX = obj.sx, dMinY = obj.sy, dMinZ = obj.sz;
+      let dMaxX = -1, dMaxY = -1, dMaxZ = -1;
+
+      for (let x = ix0; x <= ix1; x++) {
+        const xOff = x * strideX;
+        const cxOff = (x >> 5) * cY;
+        for (let y = iy0; y <= iy1; y++) {
+          const xyOff = xOff + y * strideY;
+          const cyOff = (cxOff + (y >> 5)) * cZ;
+          for (let z = iz0; z <= iz1; z++) {
+            const idx = xyOff + z;
+            const pid = data[idx];
+            if (pid === 0) continue;
+            if (carvedHere === 0) {
+              this.ensureMutableData(obj);
+              data = obj.data;
+              counts = obj.chunkSolidCount;
+            }
+            data[idx] = 0;
+            counts[cyOff + (z >> 5)]--;
+            if (x < dMinX) dMinX = x; if (x > dMaxX) dMaxX = x;
+            if (y < dMinY) dMinY = y; if (y > dMaxY) dMaxY = y;
+            if (z < dMinZ) dMinZ = z; if (z > dMaxZ) dMaxZ = z;
+            carvedHere++;
+            carvedCampus++;
+            if (chipsSpawned < 28) {
+              const pal = this.manifest.palette[pid] ?? [180, 175, 168, 0];
+              this.debris.spawnVoxel(
+                obj.minX + (x + 0.5) * vs,
+                obj.minY + (y + 0.5) * vs,
+                obj.minZ + (z + 0.5) * vs,
+                (Math.random() - 0.5) * 4.5,
+                1.5 + Math.random() * 2.5,
+                (Math.random() - 0.5) * 4.5,
+                Math.min(0.85, vs),
+                pal[0],
+                pal[1],
+                pal[2]
+              );
+              chipsSpawned++;
+            }
+          }
+        }
+      }
+
+      if (carvedHere > 0) {
+        obj.solidCount = Math.max(0, obj.solidCount - carvedHere);
+        markDirtyBox(obj, dMinX, dMinY, dMinZ, dMaxX, dMaxY, dMaxZ);
+        obj.modified = true;
+        obj.editVersion++;
+        this.pendingRemeshObjs.add(obj);
+        if (!obj.spec.isTerrain) {
+          obj.needsConnectivity = true;
+          obj.connectivityCooldown = CONNECTIVITY_COALESCE_SEC;
+          obj.lastTriggerPos.copy(box.center);
+          obj.lastTriggerSpeed = 10;
+          this.pendingConnectivityObjs.add(obj);
+        }
+      }
+    }
+
+    if (carvedCampus > 0) {
+      carvedTotal += carvedCampus;
+      if (this.sparseGrid.hasChunksNearAABB(minX - 1.2, minY - 1.2, minZ - 1.2, maxX + 1.2, maxY + 1.2, maxZ + 1.2)) {
+        this.sparseGrid.needsConnectivity = true;
+        this.sparseGrid.connectivityCooldown = CONNECTIVITY_COALESCE_SEC;
+        this.sparseGrid.lastTriggerPos.copy(box.center);
+        this.sparseGrid.lastTriggerSpeed = 10;
+      }
+      this.onRegionChanged?.({
+        minX: minX - 1,
+        maxX: maxX + 1,
+        minZ: minZ - 1,
+        maxZ: maxZ + 1,
+      });
+    }
+    return carvedTotal;
   }
 
   public carveSphere(
@@ -4049,6 +4480,15 @@ export class VoxelWorld {
     this.asyncSceneMutated = false;
     this.sparseGrid.needsConnectivity = false;
     this.sparseGrid.connectivityCooldown = 0;
+    this.incursionNpcBlastTimer = 0;
+    this.incursionStats = {
+      totalContactVoxelsCarved: 0,
+      mainVoxelsCrushed: 0,
+      mirrorVoxelsCrushed: 0,
+      userVoxelsCrushed: 0,
+      activeOverlapPairs: 0,
+      collisionTicks: 0,
+    };
     this.shatterQueue = [];
     this.shatterQueueBuilt = false;
     this.setZeroGravity(false);
