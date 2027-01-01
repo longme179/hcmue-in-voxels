@@ -50,7 +50,7 @@ const DECK_TABS: readonly { id: DeckTab; label: string; icon: string; title: str
 ];
 
 const PROJECTILE_KINDS: readonly { id: ProjectileKind; icon: string; label: string }[] = [
-  { id: 'breacher', icon: uiIconUrl('icon_breacher.png'), label: 'Breach' },
+  { id: 'breacher', icon: uiIconUrl('icon_breacher.png'), label: 'Orb' },
   { id: 'boulder', icon: uiIconUrl('icon_boulder.png'), label: 'Rock' },
   { id: 'wreckingball', icon: uiIconUrl('icon_wreckingball.png'), label: 'Ball' },
   { id: 'container', icon: uiIconUrl('icon_container.png'), label: 'Crate' },
@@ -266,7 +266,7 @@ export function HudApp({ app, store }: HudAppProps) {
       const cur = store.projectileKind.value;
       return (
         <div class="px-drawer sub-bar" id="tool-subpanel">
-          <span class="sub-bar-tag">Ammo</span>
+          <span class="sub-bar-tag">Object</span>
           {PROJECTILE_KINDS.map((k) => (
             <button
               key={k.id}
