@@ -702,7 +702,8 @@ export function HudApp({ app, store }: HudAppProps) {
               <p>
                 Trang web <strong>không đại diện, không liên kết, không giả mạo và không được bảo trợ</strong> bởi
                 Trường Đại học Sư phạm TP.HCM (HCMUE) hay bất kỳ cơ quan, tổ chức nào. Mọi tương tác vật lý voxel chỉ
-                là mô phỏng hư cấu và không phản ánh ý kiến hay tác động thực tế nào.
+                là mô phỏng hư cấu và không phản ánh ý kiến hay tác động thực tế nào. Hình ảnh Quốc kỳ và các biểu trưng
+                nhà nước đã được chủ động lược bỏ khỏi bản đồ voxel để tuân thủ quy định pháp luật.
               </p>
             </div>
 
@@ -710,7 +711,9 @@ export function HudApp({ app, store }: HudAppProps) {
               <div class="info-section-label">Unofficial Fan Project Notice (English)</div>
               <p>
                 Non-commercial personal portfolio sandbox inspired by campus architecture. No ads, no monetization, no
-                user accounts, and no personal data collection. Custom blocks stay locally in your browser (IndexedDB).
+                user accounts, and no personal data collection. National flags and official state emblems are
+                intentionally omitted from the voxel map for legal compliance. Custom blocks stay locally in your
+                browser (IndexedDB).
               </p>
               <p>
                 Map footprint references inspired by OpenStreetMap contributors (ODbL). For inquiries, edits, or
