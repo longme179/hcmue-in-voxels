@@ -1,7 +1,11 @@
 import './ui/hud.css';
 import { ASSET_MANIFEST } from './assetManifest';
 import { SandboxApp, selectRendererBackend } from './engine/SandboxApp';
-import { ensureFreshVersionOnBoot, startUpdateWatcher } from './engine/versionCheck';
+import {
+  ensureFreshVersionOnBoot,
+  installStaleAssetRecovery,
+  startUpdateWatcher,
+} from './engine/versionCheck';
 import { SandboxHUD } from './ui/hud';
 import { VoxelWorld } from './voxel/VoxelWorld';
 import type { LoadProgress } from './types';
@@ -24,6 +28,7 @@ async function bootstrap(): Promise<void> {
   };
 
   try {
+    installStaleAssetRecovery();
     const reloadingForUpdate = await ensureFreshVersionOnBoot();
     if (reloadingForUpdate) return;
 

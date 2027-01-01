@@ -17,7 +17,7 @@ import {
   type TimeScale,
   type ToolId,
 } from '../types';
-import type { HudStore } from './hudStore';
+import type { DeckTab, HudStore } from './hudStore';
 
 interface ToolDef {
   id: ToolId;
@@ -43,6 +43,12 @@ const CREATE_TOOLS: readonly ToolDef[] = [
 
 const ALL_ACTION_TOOLS: readonly ToolDef[] = [...FX_TOOLS, ...CREATE_TOOLS];
 
+const DECK_TABS: readonly { id: DeckTab; label: string; icon: string; title: string }[] = [
+  { id: 'all', label: 'All', icon: uiIconUrl('icon_tab_all.png'), title: 'All Sandbox Tools' },
+  { id: 'powers', label: 'Powers', icon: uiIconUrl('icon_tab_powers.png'), title: 'Destruction & God Powers' },
+  { id: 'create', label: 'Create', icon: uiIconUrl('icon_tab_create.png'), title: 'Build Voxels & Spawn Mini-Figs' },
+];
+
 const PROJECTILE_KINDS: readonly { id: ProjectileKind; icon: string; label: string }[] = [
   { id: 'breacher', icon: uiIconUrl('icon_breacher.png'), label: 'Breach' },
   { id: 'boulder', icon: uiIconUrl('icon_boulder.png'), label: 'Rock' },
@@ -53,6 +59,18 @@ const PROJECTILE_KINDS: readonly { id: ProjectileKind; icon: string; label: stri
 
 const BRUSH_SIZES: readonly BuildBrushSize[] = [1, 2, 4];
 const NPC_BATCHES: readonly NpcSpawnBatch[] = [1, 5, 20];
+
+const TOOL_TITLES: Record<ToolId, string> = {
+  hand: 'Divine Hand',
+  throw: 'Throw',
+  meteor: 'Meteor',
+  tornado: 'Tornado',
+  purple: 'Purple',
+  laser: 'Laser',
+  incursion: 'Incursion',
+  build: 'Build',
+  npc: 'Mini-Figs',
+};
 
 interface HudAppProps {
   app: SandboxApp;
@@ -78,7 +96,25 @@ export function HudApp({ app, store }: HudAppProps) {
 
   const selectTool = (tool: ToolId): void => {
     store.activeTool.value = tool;
+    const tab = store.deckTab.value;
+    if (tab === 'powers' && (tool === 'build' || tool === 'npc')) {
+      store.deckTab.value = 'all';
+    } else if (tab === 'create' && FX_TOOLS.some((t) => t.id === tool)) {
+      store.deckTab.value = 'all';
+    }
     app.setTool(tool);
+  };
+
+  const selectDeckTab = (tab: DeckTab): void => {
+    store.deckTab.value = tab;
+    const cur = store.activeTool.value;
+    if (tab === 'powers' && (cur === 'build' || cur === 'npc')) {
+      store.activeTool.value = 'meteor';
+      app.setTool('meteor');
+    } else if (tab === 'create' && FX_TOOLS.some((t) => t.id === cur)) {
+      store.activeTool.value = 'build';
+      app.setTool('build');
+    }
   };
 
   const setCameraMode = (mode: CameraMode): void => {
@@ -202,6 +238,7 @@ export function HudApp({ app, store }: HudAppProps) {
   }, [app, store]);
 
   const activeTool = store.activeTool.value;
+  const deckTab = store.deckTab.value;
   const cameraMode = store.cameraMode.value;
   const timeScale = store.timeScale.value;
   const lighting = store.lighting.value;
@@ -209,12 +246,27 @@ export function HudApp({ app, store }: HudAppProps) {
   const settingsOpen = store.settingsOpen.value;
   const infoOpen = store.infoOpen.value;
   const pendingUpdate = store.pendingUpdateVersion.value;
+  const tornadoCount = store.tornadoCount.value;
+  const placedBlockCount = store.placedBlockCount.value;
+  const npcCount = store.npcCount.value;
+
+  const showFxTools = deckTab === 'all' || deckTab === 'powers';
+  const showCreateTools = deckTab === 'all' || deckTab === 'create';
+
+  const getActivePlaqueText = (): string => {
+    const base = TOOL_TITLES[activeTool];
+    if (activeTool === 'build' && placedBlockCount > 0) return `${base} · ${placedBlockCount}`;
+    if (activeTool === 'npc' && npcCount > 0) return `${base} · ${npcCount}`;
+    if (activeTool === 'tornado' && tornadoCount > 0) return `${base} · ${tornadoCount}`;
+    return base;
+  };
 
   const renderSubpanel = () => {
     if (activeTool === 'throw') {
       const cur = store.projectileKind.value;
       return (
-        <div class="px-panel sub-bar" id="tool-subpanel">
+        <div class="px-drawer sub-bar" id="tool-subpanel">
+          <span class="sub-bar-tag">Ammo</span>
           {PROJECTILE_KINDS.map((k) => (
             <button
               key={k.id}
@@ -235,7 +287,8 @@ export function HudApp({ app, store }: HudAppProps) {
 
     if (activeTool === 'meteor') {
       return (
-        <div class="px-panel sub-bar" id="tool-subpanel">
+        <div class="px-drawer sub-bar" id="tool-subpanel">
+          <span class="sub-bar-tag">Sky Strike</span>
           <button
             class="px-btn warm"
             id="btn-meteor-shower"
@@ -249,17 +302,19 @@ export function HudApp({ app, store }: HudAppProps) {
     }
 
     if (activeTool === 'tornado') {
-      const count = store.tornadoCount.value;
       return (
-        <div class={`px-panel sub-bar ${count === 0 ? 'hidden' : ''}`} id="tool-subpanel">
-          {count > 0 && (
-            <button
-              class="px-btn danger"
-              id="btn-clear-tornado"
-              onClick={() => app.tools.clearTornadoes()}
-            >
-              Clear ({count})
-            </button>
+        <div class={`px-drawer sub-bar ${tornadoCount === 0 ? 'hidden' : ''}`} id="tool-subpanel">
+          {tornadoCount > 0 && (
+            <>
+              <span class="sub-bar-tag">Active: {tornadoCount}</span>
+              <button
+                class="px-btn danger"
+                id="btn-clear-tornado"
+                onClick={() => app.tools.clearTornadoes()}
+              >
+                Clear ({tornadoCount})
+              </button>
+            </>
           )}
         </div>
       );
@@ -268,7 +323,8 @@ export function HudApp({ app, store }: HudAppProps) {
     if (activeTool === 'purple') {
       const isMax = store.purpleMaxMode.value;
       return (
-        <div class="px-panel sub-bar" id="tool-subpanel">
+        <div class="px-drawer sub-bar" id="tool-subpanel">
+          <span class="sub-bar-tag">Output</span>
           <button
             class={`px-btn ${!isMax ? 'active' : ''}`}
             data-pmode="100"
@@ -296,7 +352,8 @@ export function HudApp({ app, store }: HudAppProps) {
     if (activeTool === 'incursion') {
       const st = store.incursionState.value;
       return (
-        <div class="px-panel sub-bar" id="tool-subpanel">
+        <div class="px-drawer sub-bar" id="tool-subpanel">
+          <span class="sub-bar-tag">Rift</span>
           {st === 'idle' && (
             <button
               class="px-btn warm"
@@ -330,16 +387,16 @@ export function HudApp({ app, store }: HudAppProps) {
       const mode = store.buildMode.value;
       const brush = store.buildBrushSize.value;
       const matId = store.buildMaterial.value;
-      const blockCount = store.placedBlockCount.value;
       const hasSaved = store.hasSavedBuilds.value;
       return (
-        <div class="px-panel sub-bar" id="tool-subpanel">
+        <div class="px-drawer sub-bar" id="tool-subpanel">
           <button
             class={`px-btn ${mode === 'place' ? 'mint' : ''}`}
             data-bmode="place"
             title="Place voxel blocks (LMB)"
             onClick={() => setBuildMode('place')}
           >
+            <img class="px-icon px-icon-16" src={uiIconUrl('icon_place.png')} alt="Place" />
             Place
           </button>
           <button
@@ -348,6 +405,7 @@ export function HudApp({ app, store }: HudAppProps) {
             title="Erase placed blocks or sculpt campus walls (Alt+Click)"
             onClick={() => setBuildMode('erase')}
           >
+            <img class="px-icon px-icon-16" src={uiIconUrl('icon_erase.png')} alt="Erase" />
             Erase
           </button>
           <span class="px-sep" />
@@ -376,7 +434,7 @@ export function HudApp({ app, store }: HudAppProps) {
             ))}
           </div>
           <span class="px-sep" />
-          {blockCount > 0 && (
+          {placedBlockCount > 0 && (
             <>
               <button
                 class="px-btn sky"
@@ -386,6 +444,7 @@ export function HudApp({ app, store }: HudAppProps) {
                   void app.tools.shareBuildLink().then((res) => flashToast(res.message));
                 }}
               >
+                <img class="px-icon px-icon-16" src={uiIconUrl('icon_share.png')} alt="Share" />
                 Share
               </button>
               <button
@@ -396,6 +455,7 @@ export function HudApp({ app, store }: HudAppProps) {
                   void app.tools.exportBuildFile().then((res) => flashToast(res.message));
                 }}
               >
+                <img class="px-icon px-icon-16" src={uiIconUrl('icon_export.png')} alt="Export" />
                 Export
               </button>
             </>
@@ -406,6 +466,7 @@ export function HudApp({ app, store }: HudAppProps) {
             title="Import .hcmuebuild file or share link text"
             onClick={() => importInputRef.current?.click()}
           >
+            <img class="px-icon px-icon-16" src={uiIconUrl('icon_import.png')} alt="Import" />
             Import
           </button>
           <input
@@ -422,7 +483,7 @@ export function HudApp({ app, store }: HudAppProps) {
               void app.tools.importBuildFromFile(file).then((res) => flashToast(res.message));
             }}
           />
-          {(blockCount > 0 || hasSaved) && (
+          {(placedBlockCount > 0 || hasSaved) && (
             <>
               <span class="px-sep" />
               <button
@@ -431,7 +492,7 @@ export function HudApp({ app, store }: HudAppProps) {
                 title="Delete all saved custom blocks"
                 onClick={() => void app.tools.clearUserBuilds()}
               >
-                {blockCount > 0 ? `Clear (${blockCount})` : 'Clear Saved'}
+                {placedBlockCount > 0 ? `Clear (${placedBlockCount})` : 'Clear Saved'}
               </button>
             </>
           )}
@@ -441,13 +502,13 @@ export function HudApp({ app, store }: HudAppProps) {
 
     if (activeTool === 'npc') {
       const batch = store.npcSpawnBatch.value;
-      const npcCount = store.npcCount.value;
       return (
-        <div class="px-panel sub-bar" id="tool-subpanel">
+        <div class="px-drawer sub-bar" id="tool-subpanel">
+          <span class="sub-bar-tag">Spawn</span>
           {NPC_BATCHES.map((b) => (
             <button
               key={b}
-              class={`px-btn ${batch === b ? 'sky' : ''}`}
+              class={`px-btn ${batch === b ? 'mint' : ''}`}
               data-npcbatch={b}
               title={`Click map to spawn ${b} voxel mini-fig${b > 1 ? 's' : ''}`}
               onClick={() => setNpcSpawnBatch(b)}
@@ -462,6 +523,7 @@ export function HudApp({ app, store }: HudAppProps) {
             title="Spawn 50 voxel mini-figs across the island"
             onClick={() => app.tools.spawnNpcCrowd(50)}
           >
+            <img class="px-icon px-icon-16" src={uiIconUrl('icon_crowd.png')} alt="Crowd" />
             Crowd +50
           </button>
           {npcCount > 0 && (
@@ -481,7 +543,7 @@ export function HudApp({ app, store }: HudAppProps) {
       );
     }
 
-    return <div class="px-panel sub-bar hidden" id="tool-subpanel" />;
+    return <div class="px-drawer sub-bar hidden" id="tool-subpanel" />;
   };
 
   return (
@@ -490,7 +552,7 @@ export function HudApp({ app, store }: HudAppProps) {
         <button
           class={`px-btn ${cameraMode === 'orbit' ? 'sky' : ''}`}
           data-cam="orbit"
-          title="Orbit Camera"
+          title="Orbit Camera (V)"
           onClick={() => setCameraMode('orbit')}
         >
           <img class="px-icon px-icon-16" src={uiIconUrl('icon_orbit.png')} alt="Orbit" />
@@ -505,23 +567,25 @@ export function HudApp({ app, store }: HudAppProps) {
           <img class="px-icon px-icon-16" src={uiIconUrl('icon_drone.png')} alt="Drone" />
           Fly
         </button>
-        <select
-          class="px-select"
-          id="preset-select"
-          aria-label="Camera View"
-          value={store.cameraPreset.value}
-          onChange={(e) => {
-            const val = (e.currentTarget as HTMLSelectElement).value;
-            store.cameraPreset.value = val;
-            app.flyToPreset(val);
-          }}
-        >
-          {CAMERA_PRESETS.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.label}
-            </option>
-          ))}
-        </select>
+        <span class="px-select-wrap">
+          <select
+            class="px-select"
+            id="preset-select"
+            aria-label="Camera View"
+            value={store.cameraPreset.value}
+            onChange={(e) => {
+              const val = (e.currentTarget as HTMLSelectElement).value;
+              store.cameraPreset.value = val;
+              app.flyToPreset(val);
+            }}
+          >
+            {CAMERA_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </span>
         <span class="px-sep" />
         <button
           class={`px-btn ${infoOpen ? 'sky' : ''}`}
@@ -549,7 +613,7 @@ export function HudApp({ app, store }: HudAppProps) {
         <button
           class={`px-btn ${timeScale === 0.2 ? 'active' : ''}`}
           data-time="0.2"
-          title="0.2x"
+          title="0.2x Slow Motion"
           onClick={() => setTimeScale(0.2)}
         >
           0.2x
@@ -557,15 +621,15 @@ export function HudApp({ app, store }: HudAppProps) {
         <button
           class={`px-btn ${timeScale === 0.5 ? 'active' : ''}`}
           data-time="0.5"
-          title="0.5x"
+          title="0.5x Half Speed"
           onClick={() => setTimeScale(0.5)}
         >
           0.5x
         </button>
         <button
-          class={`px-btn px-btn-icon-only ${timeScale === 1 ? 'active' : ''}`}
+          class={`px-btn px-btn-icon-only ${timeScale === 1 ? 'mint' : ''}`}
           data-time="1"
-          title="1x"
+          title="1x Normal Speed"
           onClick={() => setTimeScale(1)}
         >
           <img class="px-icon px-icon-16" src={uiIconUrl('icon_play.png')} alt="1x" />
@@ -574,7 +638,7 @@ export function HudApp({ app, store }: HudAppProps) {
         <button
           class={`px-btn px-btn-icon-only ${lighting === 'day' ? 'active' : ''}`}
           data-light="day"
-          title="Day"
+          title="Daylight"
           onClick={() => setLighting('day')}
         >
           <img class="px-icon px-icon-16" src={uiIconUrl('icon_day.png')} alt="Day" />
@@ -582,15 +646,15 @@ export function HudApp({ app, store }: HudAppProps) {
         <button
           class={`px-btn px-btn-icon-only ${lighting === 'sunset' ? 'active' : ''}`}
           data-light="sunset"
-          title="Sunset"
+          title="Golden Sunset"
           onClick={() => setLighting('sunset')}
         >
           <img class="px-icon px-icon-16" src={uiIconUrl('icon_sunset.png')} alt="Sunset" />
         </button>
         <button
-          class={`px-btn px-btn-icon-only ${lighting === 'night' ? 'active' : ''}`}
+          class={`px-btn px-btn-icon-only ${lighting === 'night' ? 'sky' : ''}`}
           data-light="night"
-          title="Night"
+          title="Starlit Night"
           onClick={() => setLighting('night')}
         >
           <img class="px-icon px-icon-16" src={uiIconUrl('icon_night.png')} alt="Night" />
@@ -617,13 +681,13 @@ export function HudApp({ app, store }: HudAppProps) {
           title="New version available — click to reload"
           onClick={() => void triggerCleanReload(pendingUpdate ?? String(Date.now()))}
         >
-          <img class="px-icon px-icon-16" src={uiIconUrl('icon_reset.png')} alt="Update" />
+          <img class="px-icon px-icon-16" src={uiIconUrl('icon_update.png')} alt="Update" />
           Update
         </button>
         <button
           class="px-btn danger"
           id="btn-reset-island"
-          title="Reset (R)"
+          title="Reset Island (R)"
           onClick={resetIsland}
         >
           <img class="px-icon px-icon-16" src={uiIconUrl('icon_reset.png')} alt="Reset" />
@@ -636,16 +700,17 @@ export function HudApp({ app, store }: HudAppProps) {
         class={`px-panel settings-popover ${settingsOpen ? '' : 'hidden'}`}
         id="settings-popover"
       >
-        <div class="settings-section-title">Graphics</div>
+        <div class="settings-section-title">Graphics Quality</div>
         <div class="settings-gfx-row">
           <button
-            class={`px-btn gfx-card ${quality === 'low' ? 'active' : ''}`}
+            class={`px-btn gfx-card ${quality === 'low' ? 'mint' : ''}`}
             data-quality="low"
             title="Low — Fast & No Shadows"
             onClick={() => setQuality('low')}
           >
             <img class="px-icon px-icon-16" src={uiIconUrl('icon_gfx_low.png')} alt="Low" />
             <span class="gfx-label">Low</span>
+            <span class="gfx-hint">Fast</span>
           </button>
           <button
             class={`px-btn gfx-card ${quality === 'medium' ? 'active' : ''}`}
@@ -655,15 +720,17 @@ export function HudApp({ app, store }: HudAppProps) {
           >
             <img class="px-icon px-icon-16" src={uiIconUrl('icon_gfx_med.png')} alt="Medium" />
             <span class="gfx-label">Medium</span>
+            <span class="gfx-hint">Shadows</span>
           </button>
           <button
-            class={`px-btn gfx-card ${quality === 'high' ? 'active' : ''}`}
+            class={`px-btn gfx-card ${quality === 'high' ? 'sky' : ''}`}
             data-quality="high"
             title="High — Crisp Shadows & AO"
             onClick={() => setQuality('high')}
           >
             <img class="px-icon px-icon-16" src={uiIconUrl('icon_gfx_high.png')} alt="High" />
             <span class="gfx-label">High</span>
+            <span class="gfx-hint">Crisp AO</span>
           </button>
         </div>
       </div>
@@ -734,53 +801,90 @@ export function HudApp({ app, store }: HudAppProps) {
 
       <div class="hud-bottom">
         {store.buildToast.value && (
-          <div class="px-panel build-toast" id="build-toast" role="status">
+          <div class="px-badge build-toast" id="build-toast" role="status">
             {store.buildToast.value}
           </div>
         )}
         {renderSubpanel()}
-        <div class="hotbar-row">
-          <div class="px-panel hotbar-hand">
+        <div class="deck-shell">
+          <div class="deck-tabs-row" role="tablist" aria-label="Tool Categories">
+            <div class="deck-tabs-group">
+              {DECK_TABS.map((tab) => {
+                const isActive = deckTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    role="tab"
+                    aria-selected={isActive}
+                    data-tab={tab.id}
+                    title={tab.title}
+                    class={`deck-tab ${isActive ? `active tab-${tab.id}` : ''}`}
+                    onClick={() => selectDeckTab(tab.id)}
+                  >
+                    <img class="px-icon px-icon-14" src={tab.icon} alt={tab.label} />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div class="px-badge active-power-plaque" id="active-power-plaque">
+              {getActivePlaqueText()}
+            </div>
+          </div>
+
+          <div class="px-deck hotbar-deck" id="tool-dock">
             <button
-              class={`hotbar-slot ${activeTool === 'hand' ? 'active-sky' : ''}`}
+              class={`hotbar-slot slot-hand ${activeTool === 'hand' ? 'active-sky' : ''}`}
               data-tool="hand"
-              title="Hand — Pan & Orbit (H)"
+              title="Divine Hand — Pan & Orbit (H)"
               onClick={() => selectTool('hand')}
             >
               <span class="slot-key">H</span>
-              <img class="px-icon px-icon-20" src={uiIconUrl('icon_hand.png')} alt="Hand" />
+              <img class="px-icon px-icon-24" src={uiIconUrl('icon_hand.png')} alt="Hand" />
               <span class="slot-name">Hand</span>
             </button>
-          </div>
-          <div class="px-panel hotbar" id="tool-dock">
-            {FX_TOOLS.map((t) => (
-              <button
-                key={t.id}
-                class={`hotbar-slot ${activeTool === t.id ? 'active' : ''}`}
-                data-tool={t.id}
-                title={`${t.label} (${t.key})`}
-                onClick={() => selectTool(t.id)}
-              >
-                <span class="slot-key">{t.key}</span>
-                <img class="px-icon px-icon-20" src={t.icon} alt={t.label} />
-                <span class="slot-name">{t.label}</span>
-              </button>
-            ))}
-          </div>
-          <div class="px-panel hotbar hotbar-create" id="tool-dock-create">
-            {CREATE_TOOLS.map((t) => (
-              <button
-                key={t.id}
-                class={`hotbar-slot ${activeTool === t.id ? 'active-sky' : ''}`}
-                data-tool={t.id}
-                title={`${t.label} (${t.key})`}
-                onClick={() => selectTool(t.id)}
-              >
-                <span class="slot-key">{t.key}</span>
-                <img class="px-icon px-icon-20" src={t.icon} alt={t.label} />
-                <span class="slot-name">{t.label}</span>
-              </button>
-            ))}
+
+            {showFxTools && (
+              <>
+                <span class="deck-divider" />
+                <div class="hotbar-group" id="tool-dock-powers">
+                  {FX_TOOLS.map((t) => (
+                    <button
+                      key={t.id}
+                      class={`hotbar-slot ${activeTool === t.id ? 'active' : ''}`}
+                      data-tool={t.id}
+                      title={`${t.label} (${t.key})`}
+                      onClick={() => selectTool(t.id)}
+                    >
+                      <span class="slot-key">{t.key}</span>
+                      <img class="px-icon px-icon-24" src={t.icon} alt={t.label} />
+                      <span class="slot-name">{t.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+
+            {showCreateTools && (
+              <>
+                <span class="deck-divider" />
+                <div class="hotbar-group" id="tool-dock-create">
+                  {CREATE_TOOLS.map((t) => (
+                    <button
+                      key={t.id}
+                      class={`hotbar-slot ${activeTool === t.id ? 'active-emerald' : ''}`}
+                      data-tool={t.id}
+                      title={`${t.label} (${t.key})`}
+                      onClick={() => selectTool(t.id)}
+                    >
+                      <span class="slot-key">{t.key}</span>
+                      <img class="px-icon px-icon-24" src={t.icon} alt={t.label} />
+                      <span class="slot-name">{t.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
           </div>
         </div>
       </div>

@@ -54,6 +54,7 @@ export class SandboxHUD {
 
   public showUpdateAvailable(server: ServerVersionPayload): void {
     this.store.pendingUpdateVersion.value = server.appVersion;
+    this.showToast('New update available — click Update');
   }
 
   public dispose(): void {

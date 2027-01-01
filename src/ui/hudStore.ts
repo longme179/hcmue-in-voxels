@@ -13,8 +13,11 @@ import type {
   ToolId,
 } from '../types';
 
+export type DeckTab = 'all' | 'powers' | 'create';
+
 export interface HudStore {
   activeTool: Signal<ToolId>;
+  deckTab: Signal<DeckTab>;
   cameraMode: Signal<CameraMode>;
   cameraPreset: Signal<string>;
   timeScale: Signal<TimeScale>;
@@ -45,6 +48,7 @@ export function createHudStore(
 ): HudStore {
   return {
     activeTool: signal<ToolId>('hand'),
+    deckTab: signal<DeckTab>('all'),
     cameraMode: signal<CameraMode>('orbit'),
     cameraPreset: signal<string>('island_hero'),
     timeScale: signal<TimeScale>(1),
